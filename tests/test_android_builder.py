@@ -532,6 +532,7 @@ class AndroidBuilderTests(unittest.TestCase):
                 os.utime(log_f, (ts, ts))
 
             # Protect the oldest APK via latest.json to confirm protection overrides age.
+            self.assertEqual(android_controller.DEFAULT_KEEP_APKS, 1)
             (out_dir / "latest.json").write_text(json.dumps({"filename": names[0]}), encoding="utf-8")
             res = prune_old_android_artifacts(out_dir, logs_dir, keep=2)
             self.assertEqual(res["removed_apks"], [names[1]])

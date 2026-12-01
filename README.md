@@ -164,7 +164,7 @@ python3 tools/android_controller.py install
 python3 tools/android_controller.py install --connect --serial <phone-host>:5555
 ```
 
-Verified APKs and `.sha256` manifests are staged atomically under `.state/artifacts/android/` (with `latest.json` and automatic pruning to the newest 2 builds), while transient Gradle build directories inside `$TMPDIR/kdeconnect-android-builder` are cleaned immediately after staging. Pass `--remove` to [tools/install_android_timer.py](tools/install_android_timer.py) to disable and delete only the managed user timer.
+Verified APKs and `.sha256` manifests are staged atomically under `.state/artifacts/android/` (with `latest.json`, retaining only the latest verified build by default and pruning superseded APKs/logs immediately), while transient Gradle build directories inside `$TMPDIR/kdeconnect-android-builder` are cleaned immediately after staging. Pass `--remove` to [tools/install_android_timer.py](tools/install_android_timer.py) to disable and delete only the managed user timer.
 
 Because of the `.debug` suffix, `Debug KDE Connect` installs alongside the Google Play release without replacing it. Permissions are scoped per feature:
 

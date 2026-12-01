@@ -54,7 +54,7 @@ DEFAULT_APK_REL_PATH = Path("build/outputs/apk/debug/kdeconnect-android-debug.ap
 DEFAULT_BUILD_MODE = "debug"
 DEFAULT_GRADLE_JVMARGS = "-Xmx2048m -XX:MaxMetaspaceSize=640m"
 DEFAULT_GRADLE_WORKERS = 2
-DEFAULT_KEEP_APKS = 2
+DEFAULT_KEEP_APKS = 1
 
 APKSIGNER_OK_RE = re.compile(r"(?m)(?:^|\s)Verifies\s*$")
 VERSION_NUM_RE = re.compile(r"\d+")
@@ -1180,7 +1180,7 @@ def main() -> int:
     cycle_p.add_argument("--dry-run", action="store_true")
     cycle_p.add_argument("--force", action="store_true", help="Rebuild even if fingerprint matches or circuit-broken")
     cycle_p.add_argument("--skip-tests", action="store_true", help="Run assembleDebug only without lint/unit tests")
-    cycle_p.add_argument("--keep", type=int, default=DEFAULT_KEEP_APKS, help="Verified APKs to retain (default: 2)")
+    cycle_p.add_argument("--keep", type=int, default=DEFAULT_KEEP_APKS, help="Verified APKs to retain (default: 1)")
     cycle_p.add_argument("--no-notify", action="store_true", help="Disable desktop notifications")
 
     status_p = sub.add_parser("status", help="Show staged APK status and optional remote upstream drift")
