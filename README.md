@@ -146,6 +146,26 @@ cd ../repro/kdeconnect-android
 apksigner verify --verbose build/outputs/apk/debug/kdeconnect-android-debug.apk
 ```
 
+For automated workstation rebuilds whenever upstream `kdeconnect-android` `origin/master` or active `work/<plugin_id>` branches advance (keeping the remote OBS runner strictly for desktop `.deb` builds and installing APKs manually over USB or Wi-Fi ADB), use [tools/android_controller.py](tools/android_controller.py) and [tools/install_android_timer.py](tools/install_android_timer.py):
+
+```bash
+# Verify local SDK, JDK, apksigner, checkout, and disk-backed TMPDIR:
+python3 tools/android_controller.py verify-env
+
+# Dry-run or execute a bounded rebuild in an isolated $TMPDIR mirror (never mutates KDECONNECT_ANDROID_SRC):
+./tools/run-android-builder.sh cycle --dry-run
+./tools/run-android-builder.sh cycle
+
+# Enable periodic workstation rebuilds via systemd --user (Persistent=true, default every 6 h):
+python3 tools/install_android_timer.py
+
+# After Gate 4 virtual checks, install the latest verified APK manually to User 0 (USB or Wi-Fi ADB):
+python3 tools/android_controller.py install
+python3 tools/android_controller.py install --connect --serial <phone-host>:5555
+```
+
+Verified APKs and `.sha256` manifests are staged atomically under `.state/artifacts/android/` (with `latest.json` and automatic pruning to the newest 2 builds), while transient Gradle build directories inside `$TMPDIR/kdeconnect-android-builder` are cleaned immediately after staging. Pass `--remove` to [tools/install_android_timer.py](tools/install_android_timer.py) to disable and delete only the managed user timer.
+
 Because of the `.debug` suffix, `Debug KDE Connect` installs alongside the Google Play release without replacing it. Permissions are scoped per feature:
 
 - **Notifications (`POST_NOTIFICATIONS`):** keeps [foreground service](https://developer.android.com/develop/background-work/services/fgs/service-types) stop/consent controls visible on Android 13+.
