@@ -28,6 +28,11 @@ def validate_calendar(calendar: str) -> str:
     return cleaned
 
 
+def _quote_systemd_path(path: Path) -> str:
+    escaped = str(path).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    return f'"{escaped}"'
+
+
 def render_service_unit(project_root: Path) -> str:
     """Render the oneshot systemd --user service unit for workstation APK rebuilds."""
     root = project_root.resolve()
@@ -36,13 +41,11 @@ def render_service_unit(project_root: Path) -> str:
         f"{MARKER}\n"
         "[Unit]\n"
         "Description=KDE Connect Android Continuity APK Auto-Rebuild\n"
-        "After=network-online.target\n"
-        "Wants=network-online.target\n"
         "\n"
         "[Service]\n"
         "Type=oneshot\n"
-        f"WorkingDirectory={root}\n"
-        f"ExecStart={runner} cycle\n"
+        f"WorkingDirectory={_quote_systemd_path(root)}\n"
+        f"ExecStart={_quote_systemd_path(runner)} cycle\n"
         "Nice=10\n"
         "IOSchedulingClass=best-effort\n"
         "IOSchedulingPriority=7\n"

@@ -13,7 +13,7 @@ spec = "docs/plugins/screenstream/spec.md"
 verify_so = ["kdeconnect_screenstream.so"]
 verify_bins = ["/usr/bin/kdeconnect-screenstream-viewer"]
 verify_qml = ["/usr/share/kdeconnect/kdeconnect_screenstream_config.qml", "/usr/share/plasma/plasmoids/org.kde.kdeconnect/contents/ui/ScreenStream.qml"]
-verify_gst_elements = ["appsrc", "h264parse", "avdec_h264", "audioconvert", "audioresample", "autoaudiosink"]
+verify_gst_elements = ["appsrc", "h264parse", "avdec_h264", "audioconvert", "audioresample", "pulsesink", "autoaudiosink"]
 
 [plugins.required_needed_libs]
 "/usr/bin/kdeconnect-screenstream-viewer" = ["libgstreamer-1.0.so.0", "libQt6Widgets.so.6"]
@@ -38,6 +38,7 @@ desktop_branch = "work/otp_autofill"
 android_branch = "work/otp_autofill"
 spec = "docs/plugins/otp_autofill/spec.md"
 verify_so = ["kdeconnect_notifications.so"]
+verify_qml = ["/usr/share/kdeconnect/kdeconnect_notifications_config.qml"]
 
 [[plugins]]
 id = "continuity_camera"
@@ -48,7 +49,7 @@ android_branch = "work/continuity_camera"
 spec = "docs/plugins/continuity_camera/spec.md"
 verify_so = ["kdeconnect_continuitycamera.so"]
 verify_bins = ["/usr/bin/kdeconnect-continuitycamera-bridge"]
-verify_qml = ["/usr/share/plasma/plasmoids/org.kde.kdeconnect/contents/ui/ContinuityCamera.qml"]
+verify_qml = ["/usr/share/kdeconnect/kdeconnect_continuitycamera_config.qml", "/usr/share/plasma/plasmoids/org.kde.kdeconnect/contents/ui/ContinuityCamera.qml"]
 verify_gst_elements = ["appsrc", "h264parse", "avdec_h264", "pipewiresink"]
 
 [plugins.required_needed_libs]
@@ -62,6 +63,7 @@ desktop_branch = "work/remote_auth"
 android_branch = "work/remote_auth"
 spec = "docs/plugins/remote_auth/spec.md"
 verify_so = ["kdeconnect_remoteauth.so"]
+verify_qml = ["/usr/share/kdeconnect/kdeconnect_remoteauth_config.qml"]
 
 [[plugins]]
 id = "bt_audio_switch"
@@ -71,4 +73,4 @@ desktop_branch = "work/bt_audio_switch"
 android_branch = "work/bt_audio_switch"
 spec = "docs/plugins/bt_audio_switch/spec.md"
 verify_so = ["kdeconnect_btaudioswitch.so"]
-verify_qml = ["/usr/share/plasma/plasmoids/org.kde.kdeconnect/contents/ui/BtAudioSwitch.qml"]
+verify_qml = ["/usr/share/kdeconnect/kdeconnect_btaudioswitch_config.qml", "/usr/share/plasma/plasmoids/org.kde.kdeconnect/contents/ui/BtAudioSwitch.qml"]

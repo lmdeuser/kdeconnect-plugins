@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dmitriy Volkov <dennshield@duck.com>
+Date: Sat, 5 Dec 2026 14:02:01 +0500
+Subject: [PATCH 3/3] clipboard_images: honor sensitive clip flag on images,
+ avoid URI text fallback, and stream known-length payloads
+
+
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/clipboard/ClipboardListener.kt b/src/main/java/org/kde/kdeconnect/plugins/clipboard/ClipboardListener.kt
+index 1dff40d2500e830449d4add79f2035810b897e0f..feb0c2be024612e531e8abca2a52d759a7e5a0d8 100644
+--- a/src/main/java/org/kde/kdeconnect/plugins/clipboard/ClipboardListener.kt
++++ b/src/main/java/org/kde/kdeconnect/plugins/clipboard/ClipboardListener.kt
+@@ -31,7 +31,11 @@ class ClipboardListener {
+ 
+     interface ClipboardObserver {
+         fun clipboardChanged(content: String, contentType: ClipboardContentType)
+-        fun clipboardImageChanged(uri: Uri, mimeType: String) {}
++        fun clipboardImageChanged(
++            uri: Uri,
++            mimeType: String,
++            contentType: ClipboardContentType = ClipboardContentType.Text,
++        ) {}
+     }
+ 
+     private val observers: HashSet<ClipboardObserver> = HashSet()
+@@ -85,6 +89,7 @@ class ClipboardListener {
+         try {
+             val clip = cm.primaryClip!!
+             val item = clip.getItemAt(0)
++            val contentType = detectContentType(clip)
+             val uri = item.uri
+             if (uri != null) {
+                 if (uri == lastSetImageUri) {
+@@ -98,17 +103,16 @@ class ClipboardListener {
+                 if (ClipboardImageHelper.isSupportedImageMime(mimeType)) {
+                     updateTimestamp = System.currentTimeMillis()
+                     currentContent = null
+-                    currentContentType = ClipboardContentType.Text
++                    currentContentType = contentType
+                     lastSetImageUri = uri
+                     val resolvedMime = mimeType!!
+                     for (observer in observers) {
+-                        observer.clipboardImageChanged(uri, resolvedMime)
++                        observer.clipboardImageChanged(uri, resolvedMime, contentType)
+                     }
+                     return
+                 }
+             }
+             val content = item.coerceToText(context).toString()
+-            val contentType = detectContentType(clip)
+ 
+             if (content == currentContent && contentType == currentContentType) {
+                 return
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/clipboard/ClipboardPlugin.kt b/src/main/java/org/kde/kdeconnect/plugins/clipboard/ClipboardPlugin.kt
+index 7dc48e039bf63bd2696ef13e6ac39c990a0c4add..a9365d6287bc99ff4b68fb7bd0e80f92c9b91505 100644
+--- a/src/main/java/org/kde/kdeconnect/plugins/clipboard/ClipboardPlugin.kt
++++ b/src/main/java/org/kde/kdeconnect/plugins/clipboard/ClipboardPlugin.kt
+@@ -131,7 +131,19 @@ class ClipboardPlugin : Plugin() {
+             propagateClipboard(content)
+         }
+ 
+-        override fun clipboardImageChanged(uri: Uri, mimeType: String) {
++        override fun clipboardImageChanged(
++            uri: Uri,
++            mimeType: String,
++            contentType: ClipboardListener.ClipboardContentType,
++        ) {
++            if (contentType == ClipboardListener.ClipboardContentType.Password &&
++                preferences.getBoolean(
++                    context.getString(R.string.clipboard_preference_key_skip_sensitive),
++                    false,
++                )
++            ) {
++                return
++            }
+             sendClipboardImageUri(uri, showToast = false)
+         }
+     }
+@@ -210,8 +222,16 @@ class ClipboardPlugin : Plugin() {
+             if (clipboardManager.hasPrimaryClip()) {
+                 item = clipboardManager.primaryClip!!.getItemAt(0)
+                 val uri = item.uri
+-                if (uri != null && sendClipboardImageUri(uri, showToast = true)) {
+-                    return
++                if (uri != null) {
++                    val mime = try {
++                        context.contentResolver.getType(uri)
++                    } catch (_: SecurityException) {
++                        null
++                    }
++                    if (ClipboardImageHelper.isSupportedImageMime(mime)) {
++                        sendClipboardImageUri(uri, showToast = true)
++                        return
++                    }
+                 }
+                 val content = item.coerceToText(this.context).toString()
+                 // Don't check if the content is sensitive, just send it
+@@ -239,32 +259,49 @@ class ClipboardPlugin : Plugin() {
+         val mainHandler = Handler(Looper.getMainLooper())
+         ThreadHelper.runOnNewThread {
+             try {
+-                var openedAfd = false
+-                val afdBytes = try {
+-                    appContext.contentResolver.openAssetFileDescriptor(uri, "r")?.use { fd ->
+-                        openedAfd = true
+-                        if (!ClipboardImageHelper.isDeclaredSizeWithinLimit(fd.length)) {
+-                            Log.w(TAG, "Clipboard image exceeds size limit: ${fd.length} bytes")
+-                            return@runOnNewThread
++                val payload: NetworkPacket.Payload? = run {
++                    val afd = try {
++                        appContext.contentResolver.openAssetFileDescriptor(uri, "r")
++                    } catch (_: FileNotFoundException) {
++                        null
++                    }
++                    if (afd != null) {
++                        val declaredLength = afd.length
++                        if (!ClipboardImageHelper.isDeclaredSizeWithinLimit(declaredLength)) {
++                            Log.w(TAG, "Clipboard image exceeds size limit: $declaredLength bytes")
++                            afd.close()
++                            return@run null
++                        }
++                        if (declaredLength > 0L) {
++                            // Stream directly when length is known so large clipboard images avoid JVM heap spikes.
++                            try {
++                                NetworkPacket.Payload(afd.createInputStream(), declaredLength)
++                            } catch (e: IOException) {
++                                afd.close()
++                                throw e
++                            }
++                        } else {
++                            val bytes = afd.use { fd ->
++                                fd.createInputStream().use { stream ->
++                                    ClipboardImageHelper.readBytesBounded(stream, ClipboardImageHelper.MAX_CLIPBOARD_IMAGE_BYTES)
++                                }
++                            }
++                            bytes?.let { NetworkPacket.Payload(it) }
+                         }
+-                        fd.createInputStream().use { stream ->
++                    } else {
++                        val bytes = appContext.contentResolver.openInputStream(uri)?.use { stream ->
+                             ClipboardImageHelper.readBytesBounded(stream, ClipboardImageHelper.MAX_CLIPBOARD_IMAGE_BYTES)
+                         }
++                        bytes?.let { NetworkPacket.Payload(it) }
+                     }
+-                } catch (_: FileNotFoundException) {
+-                    null
+                 }
+-                val bytes = if (openedAfd) {
+-                    afdBytes
+-                } else {
+-                    appContext.contentResolver.openInputStream(uri)?.use { stream ->
+-                        ClipboardImageHelper.readBytesBounded(stream, ClipboardImageHelper.MAX_CLIPBOARD_IMAGE_BYTES)
+-                    }
+-                } ?: return@runOnNewThread
++                if (payload == null) {
++                    return@runOnNewThread
++                }
+ 
+                 val np = NetworkPacket(PACKET_TYPE_CLIPBOARD_FILE)
+                 np["filename"] = "${System.currentTimeMillis()}$ext"
+-                np.payload = NetworkPacket.Payload(bytes)
++                np.payload = payload
+                 device.sendPacket(np, object : Device.SendPacketStatusCallback() {
+                     override fun onSuccess() {
+                         if (showToast) {
+@@ -275,6 +312,7 @@ class ClipboardPlugin : Plugin() {
+                     }
+ 
+                     override fun onFailure(e: Throwable) {
++                        payload.close()
+                         Log.w(TAG, "Failed to send clipboard image packet", e)
+                     }
+                 })

@@ -42,6 +42,25 @@ else
 fi
 python3 "$project/tools/upstream_sync.py" verify-debs "$libei_dir"
 
+kdeconnect_deb=$(find "$debs_dir" -maxdepth 1 -type f -name 'kdeconnect_*.deb' | head -n 1)
+if [[ -z $kdeconnect_deb ]]; then
+    echo "ERROR: Missing kdeconnect_*.deb in $debs_dir" >&2
+    exit 1
+fi
+kdeconnect_depends=$(dpkg-deb -f "$kdeconnect_deb" Depends)
+for req_dep in \
+    gstreamer1.0-libav \
+    gstreamer1.0-pipewire \
+    gstreamer1.0-plugins-bad \
+    gstreamer1.0-plugins-base \
+    gstreamer1.0-plugins-good \
+    pulseaudio-utils; do
+    if ! grep -qw "$req_dep" <<<"$kdeconnect_depends"; then
+        echo "ERROR: $kdeconnect_deb missing required Depends entry: $req_dep" >&2
+        exit 1
+    fi
+done
+
 image_tag="kdeconnect-verifier:26.04"
 dockerfile_sha=$(sha256sum "$project/obs/verifier.Dockerfile" | awk '{print $1}')
 rebuild_image=0
@@ -87,6 +106,9 @@ docker run --rm \
   --mount "type=bind,src=$libei_dir,dst=/input/libei,readonly" \
   "$image_tag" bash -lc '
 set -euo pipefail
+dpkg -i /input/libei/libei1_*.deb /input/debs/kdeconnect-libs_*.deb /input/debs/qml6-module-org-kde-kdeconnect_*.deb /input/debs/kdeconnect_*.deb
+bash -euo pipefail -c "$DEB_CHECKS"
+dpkg -P kdeconnect qml6-module-org-kde-kdeconnect kdeconnect-libs libei1
 dpkg -i /input/libei/libei1_*.deb /input/debs/kdeconnect-libs_*.deb /input/debs/qml6-module-org-kde-kdeconnect_*.deb /input/debs/kdeconnect_*.deb
 bash -euo pipefail -c "$DEB_CHECKS"
 dpkg -P kdeconnect qml6-module-org-kde-kdeconnect kdeconnect-libs libei1

@@ -1,0 +1,716 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dmitriy Volkov <dennshield@duck.com>
+Date: Sat, 5 Dec 2026 13:43:28 +0500
+Subject: [PATCH 8/9] continuity_camera: isolate opt-in v4l2loopback, drain
+ GstBus, and fix stop latch
+
+
+diff --git a/plugins/continuity_camera/bridge/main.cpp b/plugins/continuity_camera/bridge/main.cpp
+index ad6660c6861169b1ad7762e2f16fb81da4a8b595..a2d9bf6fbf873a63d7bd3ae990adca201d127eb6 100644
+--- a/plugins/continuity_camera/bridge/main.cpp
++++ b/plugins/continuity_camera/bridge/main.cpp
+@@ -41,10 +41,17 @@ int main(int argc, char *argv[])
+     QCommandLineOption nameOpt(QStringLiteral("device-name"), QStringLiteral("Device Name"), QStringLiteral("name"));
+     QCommandLineOption socketOpt(QStringLiteral("socket"), QStringLiteral("Local IPC Socket"), QStringLiteral("path"));
+     QCommandLineOption audioOpt(QStringLiteral("audio"), QStringLiteral("Enable mic audio stream"), QStringLiteral("0|1"), QStringLiteral("0"));
++    QCommandLineOption v4l2EnableOpt(QStringLiteral("v4l2-enable"),
++                                     QStringLiteral("Enable optional v4l2loopback mirror"),
++                                     QStringLiteral("0|1"),
++                                     QStringLiteral("0"));
++    QCommandLineOption v4l2DevOpt(QStringLiteral("v4l2-device"), QStringLiteral("Explicit v4l2loopback device path"), QStringLiteral("path"));
+     parser.addOption(deviceOpt);
+     parser.addOption(nameOpt);
+     parser.addOption(socketOpt);
+     parser.addOption(audioOpt);
++    parser.addOption(v4l2EnableOpt);
++    parser.addOption(v4l2DevOpt);
+     parser.process(app);
+ 
+     const QString socketPath = parser.value(socketOpt);
+@@ -69,7 +76,12 @@ int main(int argc, char *argv[])
+         ::sigaction(SIGTERM, &sa, nullptr);
+     }
+ 
+-    PipeWireBridge bridge(socketPath, parser.value(nameOpt), parser.value(audioOpt) == QLatin1String("1"));
++    PipeWireBridge bridge(socketPath,
++                          parser.value(deviceOpt),
++                          parser.value(nameOpt),
++                          parser.value(audioOpt) == QLatin1String("1"),
++                          parser.value(v4l2EnableOpt) == QLatin1String("1"),
++                          parser.value(v4l2DevOpt));
+     QObject::connect(&app, &QCoreApplication::aboutToQuit, &bridge, &PipeWireBridge::shutdown);
+ 
+     QString err;
+diff --git a/plugins/continuity_camera/bridge/pipewirebridge.cpp b/plugins/continuity_camera/bridge/pipewirebridge.cpp
+index 05e512834e9d0028fa5a85c71c3d575ebf072761..32d1d75e2ba5981850abf5f2701a58133963f8de 100644
+--- a/plugins/continuity_camera/bridge/pipewirebridge.cpp
++++ b/plugins/continuity_camera/bridge/pipewirebridge.cpp
+@@ -11,6 +11,8 @@
+ #include <QFile>
+ #include <QFileInfo>
+ #include <QLocalSocket>
++#include <QTextStream>
++#include <QTimer>
+ 
+ #include <cstring>
+ 
+@@ -192,8 +194,71 @@ void teardownGstPipeline(GstElement *&pipeline, GstElement *&appsrc)
+     appsrc = nullptr;
+ }
+ 
+-QString findWritableV4l2LoopbackDevice()
++QByteArray sanitizePipeWireNodeSuffix(const QString &deviceId)
+ {
++    QByteArray out;
++    out.reserve(24);
++    for (const QChar ch : deviceId) {
++        const ushort u = ch.unicode();
++        if ((u >= '0' && u <= '9') || (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') || u == '_') {
++            out.append(static_cast<char>(u));
++            if (out.size() >= 24) {
++                break;
++            }
++        }
++    }
++    return out.isEmpty() ? QByteArrayLiteral("default") : out;
++}
++
++bool drainBusHasFatalError(GstElement *pipeline, QString *errorOut = nullptr)
++{
++    if (!pipeline) {
++        return false;
++    }
++    GstBus *bus = gst_element_get_bus(pipeline);
++    if (!bus) {
++        return false;
++    }
++    bool fatal = false;
++    while (GstMessage *msg = gst_bus_pop(bus)) {
++        const GstMessageType mtype = GST_MESSAGE_TYPE(msg);
++        if (mtype == GST_MESSAGE_ERROR) {
++            GError *gerr = nullptr;
++            gchar *debug = nullptr;
++            gst_message_parse_error(msg, &gerr, &debug);
++            if (errorOut && gerr && errorOut->isEmpty()) {
++                *errorOut = QString::fromUtf8(gerr->message);
++            }
++            if (gerr) {
++                g_error_free(gerr);
++            }
++            if (debug) {
++                g_free(debug);
++            }
++            fatal = true;
++        } else if (mtype == GST_MESSAGE_EOS) {
++            if (errorOut && errorOut->isEmpty()) {
++                *errorOut = QStringLiteral("GStreamer pipeline reached EOS");
++            }
++            fatal = true;
++        }
++        gst_message_unref(msg);
++    }
++    gst_object_unref(bus);
++    return fatal;
++}
++
++QString findWritableV4l2LoopbackDevice(const QString &explicitPath)
++{
++    const QString trimmed = explicitPath.trimmed();
++    if (!trimmed.isEmpty()) {
++        if (!trimmed.startsWith(QLatin1String("/dev/video")) || trimmed.contains(QLatin1String(".."))) {
++            return {};
++        }
++        const QFileInfo devInfo(trimmed);
++        return (devInfo.exists() && devInfo.isWritable()) ? trimmed : QString();
++    }
++
+     const QDir v4lDir(QStringLiteral("/sys/class/video4linux"));
+     if (!v4lDir.exists()) {
+         return {};
+@@ -205,11 +270,8 @@ QString findWritableV4l2LoopbackDevice()
+             continue;
+         }
+         const QString cardName = QString::fromUtf8(nameFile.readAll()).trimmed();
+-        const bool isLoopback = cardName.contains(QLatin1String("Loopback"), Qt::CaseInsensitive)
+-            || cardName.contains(QLatin1String("KDE Connect"), Qt::CaseInsensitive)
+-            || cardName.contains(QLatin1String("Dummy"), Qt::CaseInsensitive)
+-            || cardName.contains(QLatin1String("Virtual"), Qt::CaseInsensitive);
+-        if (!isLoopback) {
++        // Match only dedicated KDE Connect loopback cards so unrelated virtual cameras (e.g. OBS) are never hijacked.
++        if (!cardName.contains(QLatin1String("KDE Connect"), Qt::CaseInsensitive)) {
+             continue;
+         }
+         const QString devPath = QStringLiteral("/dev/") + entry;
+@@ -225,17 +287,29 @@ QString findWritableV4l2LoopbackDevice()
+ struct PipeWireBridge::Private {
+     GstElement *videoPipeline = nullptr;
+     GstElement *videoAppSrc = nullptr;
++    GstElement *v4l2Pipeline = nullptr;
++    GstElement *v4l2AppSrc = nullptr;
+     GstElement *audioPipeline = nullptr;
+     GstElement *audioAppSrc = nullptr;
+     bool audioPtsInitialized = false;
+     quint64 audioNextPtsNs = 0;
+ };
+ 
+-PipeWireBridge::PipeWireBridge(const QString &socketPath, const QString &deviceName, bool enableAudio, QObject *parent)
++PipeWireBridge::PipeWireBridge(
++    const QString &socketPath,
++    const QString &deviceId,
++    const QString &deviceName,
++    bool enableAudio,
++    bool enableV4l2,
++    const QString &v4l2DevicePath,
++    QObject *parent)
+     : QObject(parent)
+     , m_socketPath(socketPath)
++    , m_deviceId(deviceId)
+     , m_deviceName(deviceName.isEmpty() ? QStringLiteral("Android Phone") : deviceName)
+     , m_enableAudio(enableAudio)
++    , m_enableV4l2(enableV4l2)
++    , m_v4l2DevicePath(v4l2DevicePath)
+     , d(new Private)
+ {
+ }
+@@ -253,6 +327,13 @@ bool PipeWireBridge::start(QString *errorOut)
+         return false;
+     }
+ 
++    if (!m_busTimer) {
++        m_busTimer = new QTimer(this);
++        m_busTimer->setInterval(250);
++        connect(m_busTimer, &QTimer::timeout, this, &PipeWireBridge::onBusPollTimeout);
++    }
++    m_busTimer->start();
++
+     m_socket = new QLocalSocket(this);
+     connect(m_socket, &QLocalSocket::readyRead, this, &PipeWireBridge::onSocketReadyRead);
+     connect(m_socket, &QLocalSocket::disconnected, this, &PipeWireBridge::onSocketDisconnected);
+@@ -282,105 +363,71 @@ bool PipeWireBridge::initPipelines(QString *errorOut)
+ 
+     const QByteArray clientName = QByteArrayLiteral("KDE Connect Continuity Camera");
+     const QByteArray camDesc = QStringLiteral("KDE Connect Camera (%1)").arg(m_deviceName).toUtf8();
+-    const QString v4l2Dev = findWritableV4l2LoopbackDevice();
+-
+-    auto buildVideoPipeline = [&](bool enableV4l2) -> bool {
++    const QByteArray nodeSuffix = sanitizePipeWireNodeSuffix(m_deviceId);
++    const QByteArray camNodeName = QByteArrayLiteral("kdeconnect_continuity_camera_") + nodeSuffix;
++    const QByteArray micNodeName = QByteArrayLiteral("kdeconnect_continuity_mic_") + nodeSuffix;
++
++    d->videoPipeline = gst_pipeline_new("continuity-camera-video");
++    d->videoAppSrc = gst_element_factory_make("appsrc", "vsrc");
++    GstElement *parser = gst_element_factory_make("h264parse", "vparse");
++    GstElement *decoder = gst_element_factory_make("avdec_h264", "vdec");
++    GstElement *convert = gst_element_factory_make("videoconvert", "vconv");
++    GstElement *videorate = gst_element_factory_make("videorate", "vrate");
++    GstElement *videoCaps = gst_element_factory_make("capsfilter", "vcaps");
++    GstElement *pwQueue = gst_element_factory_make("queue", "pwqueue");
++    GstElement *pwSink = gst_element_factory_make("pipewiresink", "vsink");
++
++    if (!d->videoPipeline || !d->videoAppSrc || !parser || !decoder || !convert || !videorate || !videoCaps
++        || !pwQueue || !pwSink) {
+         if (errorOut) {
+-            errorOut->clear();
+-        }
+-        d->videoPipeline = gst_pipeline_new("continuity-camera-video");
+-        d->videoAppSrc = gst_element_factory_make("appsrc", "vsrc");
+-        GstElement *parser = gst_element_factory_make("h264parse", "vparse");
+-        GstElement *decoder = gst_element_factory_make("avdec_h264", "vdec");
+-        GstElement *convert = gst_element_factory_make("videoconvert", "vconv");
+-        GstElement *videorate = gst_element_factory_make("videorate", "vrate");
+-        GstElement *videoCaps = gst_element_factory_make("capsfilter", "vcaps");
+-        GstElement *tee = gst_element_factory_make("tee", "vtee");
+-        GstElement *pwQueue = gst_element_factory_make("queue", "pwqueue");
+-        GstElement *pwSink = gst_element_factory_make("pipewiresink", "vsink");
+-
+-        if (!d->videoPipeline || !d->videoAppSrc || !parser || !decoder || !convert || !videorate || !videoCaps || !tee
+-            || !pwQueue || !pwSink) {
+-            if (errorOut) {
+-                *errorOut = QStringLiteral(
+-                    "Missing GStreamer video elements (appsrc, h264parse, avdec_h264, videoconvert, videorate, capsfilter, tee, queue, pipewiresink)");
+-            }
+-            if (d->videoAppSrc && !GST_OBJECT_PARENT(d->videoAppSrc)) gst_object_unref(d->videoAppSrc);
+-            if (parser && !GST_OBJECT_PARENT(parser)) gst_object_unref(parser);
+-            if (decoder && !GST_OBJECT_PARENT(decoder)) gst_object_unref(decoder);
+-            if (convert && !GST_OBJECT_PARENT(convert)) gst_object_unref(convert);
+-            if (videorate && !GST_OBJECT_PARENT(videorate)) gst_object_unref(videorate);
+-            if (videoCaps && !GST_OBJECT_PARENT(videoCaps)) gst_object_unref(videoCaps);
+-            if (tee && !GST_OBJECT_PARENT(tee)) gst_object_unref(tee);
+-            if (pwQueue && !GST_OBJECT_PARENT(pwQueue)) gst_object_unref(pwQueue);
+-            if (pwSink && !GST_OBJECT_PARENT(pwSink)) gst_object_unref(pwSink);
+-            teardownGstPipeline(d->videoPipeline, d->videoAppSrc);
+-            return false;
++            *errorOut = QStringLiteral(
++                "Missing GStreamer video elements (appsrc, h264parse, avdec_h264, videoconvert, videorate, capsfilter, queue, pipewiresink)");
+         }
++        if (d->videoAppSrc && !GST_OBJECT_PARENT(d->videoAppSrc)) gst_object_unref(d->videoAppSrc);
++        if (parser && !GST_OBJECT_PARENT(parser)) gst_object_unref(parser);
++        if (decoder && !GST_OBJECT_PARENT(decoder)) gst_object_unref(decoder);
++        if (convert && !GST_OBJECT_PARENT(convert)) gst_object_unref(convert);
++        if (videorate && !GST_OBJECT_PARENT(videorate)) gst_object_unref(videorate);
++        if (videoCaps && !GST_OBJECT_PARENT(videoCaps)) gst_object_unref(videoCaps);
++        if (pwQueue && !GST_OBJECT_PARENT(pwQueue)) gst_object_unref(pwQueue);
++        if (pwSink && !GST_OBJECT_PARENT(pwSink)) gst_object_unref(pwSink);
++        teardownGstPipeline(d->videoPipeline, d->videoAppSrc);
++        return false;
++    }
+ 
+-        configureLiveAppSrc(d->videoAppSrc, "video/x-h264,stream-format=(string)byte-stream,alignment=(string)au", 4U * 1024U * 1024U);
+-        g_object_set(parser, "config-interval", -1, nullptr);
+-        if (g_object_class_find_property(G_OBJECT_GET_CLASS(videorate), "skip-to-first")) {
+-            g_object_set(videorate, "skip-to-first", TRUE, nullptr);
+-        }
+-        GstCaps *normCaps = gst_caps_from_string("video/x-raw,format=(string)I420,framerate=(fraction)30/1");
+-        g_object_set(videoCaps, "caps", normCaps, nullptr);
+-        gst_caps_unref(normCaps);
+-        g_object_set(tee, "allow-not-linked", TRUE, nullptr);
+-        g_object_set(pwQueue, "max-size-buffers", static_cast<guint>(2), "leaky", 2, nullptr);
+-
+-        configurePipeWireProvideSink(pwSink, clientName, "Video", "Camera", "Video/Source", "kdeconnect_continuity_camera", camDesc);
+-
+-        gst_bin_add_many(GST_BIN(d->videoPipeline), d->videoAppSrc, parser, decoder, convert, videorate, videoCaps, tee, pwQueue, pwSink, nullptr);
+-        if (!gst_element_link_many(d->videoAppSrc, parser, decoder, convert, videorate, videoCaps, tee, nullptr)
+-            || !gst_element_link_many(tee, pwQueue, pwSink, nullptr)) {
+-            if (errorOut) {
+-                *errorOut = QStringLiteral("Failed to link Continuity Camera PipeWire video pipeline");
+-            }
+-            teardownGstPipeline(d->videoPipeline, d->videoAppSrc);
+-            return false;
+-        }
++    configureLiveAppSrc(d->videoAppSrc, "video/x-h264,stream-format=(string)byte-stream,alignment=(string)au", 4U * 1024U * 1024U);
++    g_object_set(parser, "config-interval", -1, nullptr);
++    if (g_object_class_find_property(G_OBJECT_GET_CLASS(videorate), "skip-to-first")) {
++        g_object_set(videorate, "skip-to-first", TRUE, nullptr);
++    }
++    GstCaps *normCaps = gst_caps_from_string("video/x-raw,format=(string)I420,framerate=(fraction)30/1");
++    g_object_set(videoCaps, "caps", normCaps, nullptr);
++    gst_caps_unref(normCaps);
++    g_object_set(pwQueue, "max-size-buffers", static_cast<guint>(2), "leaky", 2, nullptr);
+ 
+-        if (enableV4l2 && !v4l2Dev.isEmpty()) {
+-            GstElement *v4l2Queue = gst_element_factory_make("queue", "v4l2queue");
+-            GstElement *v4l2Convert = gst_element_factory_make("videoconvert", "v4l2conv");
+-            GstElement *v4l2Caps = gst_element_factory_make("capsfilter", "v4l2caps");
+-            GstElement *v4l2Sink = gst_element_factory_make("v4l2sink", "v4l2_sink");
+-            if (v4l2Queue && v4l2Convert && v4l2Caps && v4l2Sink) {
+-                g_object_set(v4l2Queue, "max-size-buffers", static_cast<guint>(2), "leaky", 2, nullptr);
+-                GstCaps *yuy2Caps = gst_caps_from_string("video/x-raw,format=(string)YUY2");
+-                g_object_set(v4l2Caps, "caps", yuy2Caps, nullptr);
+-                gst_caps_unref(yuy2Caps);
+-                g_object_set(v4l2Sink, "device", v4l2Dev.toUtf8().constData(), "sync", FALSE, nullptr);
+-                gst_bin_add_many(GST_BIN(d->videoPipeline), v4l2Queue, v4l2Convert, v4l2Caps, v4l2Sink, nullptr);
+-                if (!gst_element_link_many(tee, v4l2Queue, v4l2Convert, v4l2Caps, v4l2Sink, nullptr)) {
+-                    teardownGstPipeline(d->videoPipeline, d->videoAppSrc);
+-                    return false;
+-                }
+-            } else {
+-                if (v4l2Queue && !GST_OBJECT_PARENT(v4l2Queue)) gst_object_unref(v4l2Queue);
+-                if (v4l2Convert && !GST_OBJECT_PARENT(v4l2Convert)) gst_object_unref(v4l2Convert);
+-                if (v4l2Caps && !GST_OBJECT_PARENT(v4l2Caps)) gst_object_unref(v4l2Caps);
+-                if (v4l2Sink && !GST_OBJECT_PARENT(v4l2Sink)) gst_object_unref(v4l2Sink);
+-            }
+-        }
++    configurePipeWireProvideSink(pwSink, clientName, "Video", "Camera", "Video/Source", camNodeName.constData(), camDesc);
+ 
+-        if (gst_element_set_state(d->videoPipeline, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
+-            if (errorOut) {
+-                *errorOut = QStringLiteral("Failed to start Continuity Camera video pipeline");
+-            }
+-            teardownGstPipeline(d->videoPipeline, d->videoAppSrc);
+-            return false;
++    gst_bin_add_many(GST_BIN(d->videoPipeline), d->videoAppSrc, parser, decoder, convert, videorate, videoCaps, pwQueue, pwSink, nullptr);
++    if (!gst_element_link_many(d->videoAppSrc, parser, decoder, convert, videorate, videoCaps, pwQueue, pwSink, nullptr)) {
++        if (errorOut) {
++            *errorOut = QStringLiteral("Failed to link Continuity Camera PipeWire video pipeline");
+         }
+-        return true;
+-    };
++        teardownGstPipeline(d->videoPipeline, d->videoAppSrc);
++        return false;
++    }
+ 
+-    const bool startedWithV4l2 = !v4l2Dev.isEmpty() && buildVideoPipeline(true);
+-    if (!startedWithV4l2 && !buildVideoPipeline(false)) {
+-        shutdown();
++    if (gst_element_set_state(d->videoPipeline, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
++        if (errorOut) {
++            *errorOut = QStringLiteral("Failed to start Continuity Camera video pipeline");
++        }
++        teardownGstPipeline(d->videoPipeline, d->videoAppSrc);
+         return false;
+     }
+ 
++    if (m_enableV4l2) {
++        initOptionalV4l2Pipeline();
++    }
++
+     if (m_enableAudio) {
+         d->audioPtsInitialized = false;
+         d->audioNextPtsNs = 0;
+@@ -411,7 +458,7 @@ bool PipeWireBridge::initPipelines(QString *errorOut)
+                          nullptr);
+             const QByteArray micDesc = QStringLiteral("KDE Connect Mic (%1)").arg(m_deviceName).toUtf8();
+             configurePipeWireProvideSink(
+-                apwSink, clientName, "Audio", "Communication", "Audio/Source", "kdeconnect_continuity_mic", micDesc, "960/48000");
++                apwSink, clientName, "Audio", "Communication", "Audio/Source", micNodeName.constData(), micDesc, "960/48000");
+             gst_bin_add_many(GST_BIN(d->audioPipeline), d->audioAppSrc, aqueue, aconv, aresamp, apwSink, nullptr);
+             if (!gst_element_link_many(d->audioAppSrc, aqueue, aconv, aresamp, apwSink, nullptr)
+                 || gst_element_set_state(d->audioPipeline, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
+@@ -430,8 +477,76 @@ bool PipeWireBridge::initPipelines(QString *errorOut)
+     return true;
+ }
+ 
++void PipeWireBridge::initOptionalV4l2Pipeline()
++{
++    const QString v4l2Dev = findWritableV4l2LoopbackDevice(m_v4l2DevicePath);
++    if (v4l2Dev.isEmpty()) {
++        return;
++    }
++
++    // Isolated optional pipeline so v4l2sink caps or EBUSY errors never affect PipeWire.
++    d->v4l2Pipeline = gst_pipeline_new("continuity-camera-v4l2");
++    d->v4l2AppSrc = gst_element_factory_make("appsrc", "v4l2_src");
++    GstElement *parser = gst_element_factory_make("h264parse", "v4l2_parse");
++    GstElement *decoder = gst_element_factory_make("avdec_h264", "v4l2_dec");
++    GstElement *convert = gst_element_factory_make("videoconvert", "v4l2_conv");
++    GstElement *capsfilter = gst_element_factory_make("capsfilter", "v4l2_caps");
++    GstElement *v4l2Sink = gst_element_factory_make("v4l2sink", "v4l2_sink");
++
++    if (!d->v4l2Pipeline || !d->v4l2AppSrc || !parser || !decoder || !convert || !capsfilter || !v4l2Sink) {
++        if (d->v4l2AppSrc && !GST_OBJECT_PARENT(d->v4l2AppSrc)) gst_object_unref(d->v4l2AppSrc);
++        if (parser && !GST_OBJECT_PARENT(parser)) gst_object_unref(parser);
++        if (decoder && !GST_OBJECT_PARENT(decoder)) gst_object_unref(decoder);
++        if (convert && !GST_OBJECT_PARENT(convert)) gst_object_unref(convert);
++        if (capsfilter && !GST_OBJECT_PARENT(capsfilter)) gst_object_unref(capsfilter);
++        if (v4l2Sink && !GST_OBJECT_PARENT(v4l2Sink)) gst_object_unref(v4l2Sink);
++        teardownGstPipeline(d->v4l2Pipeline, d->v4l2AppSrc);
++        return;
++    }
++
++    configureLiveAppSrc(d->v4l2AppSrc, "video/x-h264,stream-format=(string)byte-stream,alignment=(string)au", 2U * 1024U * 1024U);
++    g_object_set(parser, "config-interval", -1, nullptr);
++    GstCaps *yuy2Caps = gst_caps_from_string("video/x-raw,format=(string)YUY2");
++    g_object_set(capsfilter, "caps", yuy2Caps, nullptr);
++    gst_caps_unref(yuy2Caps);
++    g_object_set(v4l2Sink, "device", v4l2Dev.toUtf8().constData(), "sync", FALSE, nullptr);
++
++    gst_bin_add_many(GST_BIN(d->v4l2Pipeline), d->v4l2AppSrc, parser, decoder, convert, capsfilter, v4l2Sink, nullptr);
++    if (!gst_element_link_many(d->v4l2AppSrc, parser, decoder, convert, capsfilter, v4l2Sink, nullptr)
++        || gst_element_set_state(d->v4l2Pipeline, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
++        teardownGstPipeline(d->v4l2Pipeline, d->v4l2AppSrc);
++    }
++}
++
++void PipeWireBridge::onBusPollTimeout()
++{
++    if (!d) {
++        return;
++    }
++    QString videoErr;
++    if (d->videoPipeline && drainBusHasFatalError(d->videoPipeline, &videoErr)) {
++        if (!videoErr.isEmpty()) {
++            QTextStream(stderr) << QStringLiteral("ContinuityCamera PipeWire video error: ") << videoErr << QStringLiteral("\n");
++        }
++        shutdown();
++        QCoreApplication::exit(1);
++        return;
++    }
++    if (d->v4l2Pipeline && drainBusHasFatalError(d->v4l2Pipeline)) {
++        teardownGstPipeline(d->v4l2Pipeline, d->v4l2AppSrc);
++    }
++    if (d->audioPipeline && drainBusHasFatalError(d->audioPipeline)) {
++        teardownGstPipeline(d->audioPipeline, d->audioAppSrc);
++        d->audioPtsInitialized = false;
++        d->audioNextPtsNs = 0;
++    }
++}
++
+ void PipeWireBridge::shutdown()
+ {
++    if (m_busTimer) {
++        m_busTimer->stop();
++    }
+     if (m_socket) {
+         disconnect(m_socket, nullptr, this, nullptr);
+         m_socket->close();
+@@ -439,6 +554,7 @@ void PipeWireBridge::shutdown()
+         m_socket = nullptr;
+     }
+     if (d) {
++        teardownGstPipeline(d->v4l2Pipeline, d->v4l2AppSrc);
+         teardownGstPipeline(d->videoPipeline, d->videoAppSrc);
+         teardownGstPipeline(d->audioPipeline, d->audioAppSrc);
+         d->audioPtsInitialized = false;
+@@ -451,24 +567,30 @@ void PipeWireBridge::onSocketReadyRead()
+     if (!m_socket) {
+         return;
+     }
+-    const QByteArray data = m_socket->readAll();
+-    if (data.isEmpty()) {
+-        return;
+-    }
+ 
+-    QList<ContinuityCameraProtocol::StreamFrame> frames;
+-    if (!m_parser.feed(data, &frames)) {
+-        shutdown();
+-        QCoreApplication::quit();
+-        return;
+-    }
++    while (m_socket && m_socket->bytesAvailable() > 0) {
++        const QByteArray data = m_socket->read(65536);
++        if (data.isEmpty()) {
++            break;
++        }
+ 
+-    for (const auto &frame : std::as_const(frames)) {
+-        if (frame.kind == ContinuityCameraProtocol::FrameKind::ControlEos) {
+-            onSocketDisconnected();
++        QList<ContinuityCameraProtocol::StreamFrame> frames;
++        if (!m_parser.feed(data, &frames)) {
++            shutdown();
++            QCoreApplication::exit(1);
+             return;
+         }
+-        handleFrame(frame);
++
++        for (const auto &frame : std::as_const(frames)) {
++            if (frame.kind == ContinuityCameraProtocol::FrameKind::ControlEos) {
++                onSocketDisconnected();
++                return;
++            }
++            handleFrame(frame);
++            if (!m_socket) {
++                return;
++            }
++        }
+     }
+ }
+ 
+@@ -477,7 +599,17 @@ void PipeWireBridge::handleFrame(const ContinuityCameraProtocol::StreamFrame &fr
+     switch (frame.kind) {
+     case ContinuityCameraProtocol::FrameKind::CodecConfig:
+         m_codecConfig = frame.payload;
+-        pushBufferToAppSrc(d->videoAppSrc, frame.payload, frame.ptsUs, true, true);
++        if (!pushBufferToAppSrc(d->videoAppSrc, frame.payload, frame.ptsUs, true, true)) {
++            onBusPollTimeout();
++            if (d->videoPipeline) {
++                shutdown();
++                QCoreApplication::exit(1);
++            }
++            return;
++        }
++        if (d->v4l2AppSrc && !pushBufferToAppSrc(d->v4l2AppSrc, frame.payload, frame.ptsUs, true, true)) {
++            teardownGstPipeline(d->v4l2Pipeline, d->v4l2AppSrc);
++        }
+         break;
+     case ContinuityCameraProtocol::FrameKind::VideoAccessUnit: {
+         const bool keyframe = (frame.flags & ContinuityCameraProtocol::FlagKeyframe) != 0;
+@@ -485,12 +617,26 @@ void PipeWireBridge::handleFrame(const ContinuityCameraProtocol::StreamFrame &fr
+         if (keyframe && !m_codecConfig.isEmpty() && !packet.startsWith(m_codecConfig)) {
+             packet.prepend(m_codecConfig);
+         }
+-        pushBufferToAppSrc(d->videoAppSrc, packet, frame.ptsUs, true, keyframe);
++        if (!pushBufferToAppSrc(d->videoAppSrc, packet, frame.ptsUs, true, keyframe)) {
++            onBusPollTimeout();
++            if (d->videoPipeline) {
++                shutdown();
++                QCoreApplication::exit(1);
++            }
++            return;
++        }
++        if (d->v4l2AppSrc && !pushBufferToAppSrc(d->v4l2AppSrc, packet, frame.ptsUs, true, keyframe)) {
++            teardownGstPipeline(d->v4l2Pipeline, d->v4l2AppSrc);
++        }
+         break;
+     }
+     case ContinuityCameraProtocol::FrameKind::AudioPcmChunk:
+         if (d->audioPipeline && d->audioAppSrc) {
+-            pushAudioBufferToAppSrc(d->audioPipeline, d->audioAppSrc, frame.payload, d->audioPtsInitialized, d->audioNextPtsNs);
++            if (!pushAudioBufferToAppSrc(d->audioPipeline, d->audioAppSrc, frame.payload, d->audioPtsInitialized, d->audioNextPtsNs)) {
++                teardownGstPipeline(d->audioPipeline, d->audioAppSrc);
++                d->audioPtsInitialized = false;
++                d->audioNextPtsNs = 0;
++            }
+         }
+         break;
+     case ContinuityCameraProtocol::FrameKind::ControlEos:
+diff --git a/plugins/continuity_camera/bridge/pipewirebridge.h b/plugins/continuity_camera/bridge/pipewirebridge.h
+index 9d0919fe6eb4fb6a05ade687a7cce98dab0903fd..5b64480fe8fab23c9acecdfb6880ef7e0bf2b8c3 100644
+--- a/plugins/continuity_camera/bridge/pipewirebridge.h
++++ b/plugins/continuity_camera/bridge/pipewirebridge.h
+@@ -13,13 +13,20 @@
+ #include "continuitycameraprotocol.h"
+ 
+ class QLocalSocket;
++class QTimer;
+ 
+ class PipeWireBridge : public QObject
+ {
+     Q_OBJECT
+ 
+ public:
+-    explicit PipeWireBridge(const QString &socketPath, const QString &deviceName, bool enableAudio, QObject *parent = nullptr);
++    explicit PipeWireBridge(const QString &socketPath,
++                            const QString &deviceId,
++                            const QString &deviceName,
++                            bool enableAudio,
++                            bool enableV4l2 = false,
++                            const QString &v4l2DevicePath = QString(),
++                            QObject *parent = nullptr);
+     ~PipeWireBridge() override;
+ 
+     bool start(QString *errorOut = nullptr);
+@@ -28,15 +35,21 @@ public:
+ private Q_SLOTS:
+     void onSocketReadyRead();
+     void onSocketDisconnected();
++    void onBusPollTimeout();
+ 
+ private:
+     bool initPipelines(QString *errorOut);
++    void initOptionalV4l2Pipeline();
+     void handleFrame(const ContinuityCameraProtocol::StreamFrame &frame);
+ 
+     QString m_socketPath;
++    QString m_deviceId;
+     QString m_deviceName;
+     bool m_enableAudio = false;
++    bool m_enableV4l2 = false;
++    QString m_v4l2DevicePath;
+     QLocalSocket *m_socket = nullptr;
++    QTimer *m_busTimer = nullptr;
+     ContinuityCameraProtocol::StreamFrameParser m_parser;
+     QByteArray m_codecConfig;
+ 
+diff --git a/plugins/continuity_camera/continuitycameraplugin.cpp b/plugins/continuity_camera/continuitycameraplugin.cpp
+index 0e80865a302984f98d0d15feacc68690a6150454..72a862680db3b1ff54f69b7e0d745e1d061cac23 100644
+--- a/plugins/continuity_camera/continuitycameraplugin.cpp
++++ b/plugins/continuity_camera/continuitycameraplugin.cpp
+@@ -98,9 +98,18 @@ QString ContinuityCameraPlugin::dbusPath() const
+     return QLatin1String("/modules/kdeconnect/devices/%1/continuitycamera").arg(device()->id());
+ }
+ 
++void ContinuityCameraPlugin::connected()
++{
++    m_stopping = false;
++}
++
+ bool ContinuityCameraPlugin::startDefaultCamera()
+ {
+-    return startCamera(1280, 720, 30, true, m_currentLens);
++    const int w = config()->getInt(QStringLiteral("defaultWidth"), 1280);
++    const int h = config()->getInt(QStringLiteral("defaultHeight"), 720);
++    const int fps = config()->getInt(QStringLiteral("defaultFps"), 30);
++    const bool includeMic = config()->getBool(QStringLiteral("defaultIncludeMic"), true);
++    return startCamera(w, h, fps, includeMic, m_currentLens);
+ }
+ 
+ bool ContinuityCameraPlugin::startCamera(int maxWidth, int maxHeight, int fps, bool includeMic, const QString &lens)
+@@ -147,11 +156,19 @@ bool ContinuityCameraPlugin::startCamera(int maxWidth, int maxHeight, int fps, b
+ void ContinuityCameraPlugin::stopCamera()
+ {
+     const bool wasActive = active();
+-    m_stopping = true;
++    m_stopping = wasActive;
+     m_session.beginStop();
+     NetworkPacket np(PACKET_TYPE_CONTINUITYCAMERA_REQUEST, {{QStringLiteral("action"), QStringLiteral("stop_stream")}});
+     sendPacket(np);
+     teardownSession(true, false);
++    if (m_stopping) {
++        QPointer<ContinuityCameraPlugin> guard(this);
++        QTimer::singleShot(2000, this, [guard]() {
++            if (guard && !guard->active()) {
++                guard->m_stopping = false;
++            }
++        });
++    }
+     syncActiveSignal(wasActive);
+ }
+ 
+@@ -205,13 +222,27 @@ void ContinuityCameraPlugin::receivePacket(const NetworkPacket &np)
+     }
+ 
+     if (event == QLatin1String("stopped")) {
++        m_stopping = false;
+         teardownSession(true, false);
+         return;
+     }
+ 
+     if (event == QLatin1String("state")) {
++        if (np.has(QStringLiteral("lens"))) {
++            const QString remoteLens = ContinuityCameraProtocol::normalizeLens(np.get<QString>(QStringLiteral("lens")));
++            if (m_currentLens != remoteLens) {
++                m_currentLens = remoteLens;
++                Q_EMIT lensChanged();
++            }
++        }
+         const QString remoteState = np.get<QString>(QStringLiteral("state"));
+-        if (remoteState == QLatin1String("error") || remoteState == QLatin1String("stopped")) {
++        if (remoteState == QLatin1String("error") || remoteState == QLatin1String("stopped")
++            || remoteState == QLatin1String("idle")) {
++            m_stopping = false;
++            if (remoteState == QLatin1String("error")) {
++                const QString reason = np.get<QString>(QStringLiteral("reason")).trimmed();
++                setLastError(reason.isEmpty() ? i18n("Camera stream failed on Android device.") : reason);
++            }
+             teardownSession(true, remoteState == QLatin1String("error"));
+         }
+         return;
+@@ -286,7 +317,10 @@ void ContinuityCameraPlugin::handleCaptureResult(const NetworkPacket &np)
+         return;
+     }
+ 
+-    QString dlDir = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
++    QString dlDir = config()->getString(QStringLiteral("captureDownloadDir"), QString()).trimmed();
++    if (dlDir.isEmpty()) {
++        dlDir = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
++    }
+     if (dlDir.isEmpty()) {
+         dlDir = QDir::homePath();
+     }
+@@ -379,7 +413,9 @@ bool ContinuityCameraPlugin::launchBridge(bool includeMic)
+ #endif
+     process->setProcessChannelMode(QProcess::ForwardedChannels);
+     process->setProgram(bridgeExe);
+-    process->setArguments({
++    const bool enableV4l2 = config()->getBool(QStringLiteral("enableV4l2Loopback"), false);
++    const QString v4l2DevPath = config()->getString(QStringLiteral("v4l2DevicePath"), QString()).trimmed();
++    QStringList args = {
+         QStringLiteral("--device"),
+         device()->id(),
+         QStringLiteral("--device-name"),
+@@ -388,7 +424,13 @@ bool ContinuityCameraPlugin::launchBridge(bool includeMic)
+         m_socketPath,
+         QStringLiteral("--audio"),
+         includeMic ? QStringLiteral("1") : QStringLiteral("0"),
+-    });
++        QStringLiteral("--v4l2-enable"),
++        enableV4l2 ? QStringLiteral("1") : QStringLiteral("0"),
++    };
++    if (!v4l2DevPath.isEmpty()) {
++        args << QStringLiteral("--v4l2-device") << v4l2DevPath;
++    }
++    process->setArguments(args);
+ 
+     connect(process, &QProcess::finished, this, &ContinuityCameraPlugin::onBridgeFinished);
+     m_bridgeProcess = process;
+diff --git a/plugins/continuity_camera/continuitycameraplugin.h b/plugins/continuity_camera/continuitycameraplugin.h
+index 9298472a8e20aeae69418851297211209f60c524..275387456656b99a5f0b6da83944e50f48eac410 100644
+--- a/plugins/continuity_camera/continuitycameraplugin.h
++++ b/plugins/continuity_camera/continuitycameraplugin.h
+@@ -45,6 +45,7 @@ public:
+     QString lastError() const;
+ 
+     void receivePacket(const NetworkPacket &np) override;
++    void connected() override;
+     QString dbusPath() const override;
+ 
+     Q_SCRIPTABLE bool startCamera(int maxWidth = 1280, int maxHeight = 720, int fps = 30, bool includeMic = true, const QString &lens = QStringLiteral("back"));
+diff --git a/plugins/continuity_camera/kdeconnect_continuitycamera.json.license b/plugins/continuity_camera/kdeconnect_continuitycamera.json.license
+new file mode 100644
+index 0000000000000000000000000000000000000000..1c50499b0246e053a76597cf05661d0729bb2faa
+--- /dev/null
++++ b/plugins/continuity_camera/kdeconnect_continuitycamera.json.license
+@@ -0,0 +1,2 @@
++SPDX-FileCopyrightText: 2026 Dmitriy Volkov <dennshield@duck.com>
++SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL

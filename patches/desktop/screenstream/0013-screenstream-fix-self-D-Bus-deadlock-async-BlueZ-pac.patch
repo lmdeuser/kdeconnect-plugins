@@ -1,0 +1,914 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dmitriy Volkov <dennshield@duck.com>
+Date: Sat, 5 Dec 2026 13:38:10 +0500
+Subject: [PATCH 13/14] screenstream: fix self-D-Bus deadlock, async
+ BlueZ/pactl, GstBus, and chunked reads
+
+
+diff --git a/plugins/screenstream/screenstreamplugin.cpp b/plugins/screenstream/screenstreamplugin.cpp
+index 7d1b244ef6b44e9eb984f1d48e056b5cfd550d52..72462ba04b44ab4abb4e43518e16172ad0f6a084 100644
+--- a/plugins/screenstream/screenstreamplugin.cpp
++++ b/plugins/screenstream/screenstreamplugin.cpp
+@@ -13,10 +13,12 @@
+ 
+ #include <QAbstractSocket>
+ #include <QCoreApplication>
++#include <QDBusArgument>
+ #include <QDBusConnection>
+-#include <QDBusInterface>
+ #include <QDBusMessage>
++#include <QDBusObjectPath>
+ #include <QDBusPendingCall>
++#include <QDBusPendingCallWatcher>
+ #include <QDBusReply>
+ #include <QDir>
+ #include <QFile>
+@@ -24,12 +26,12 @@
+ #include <QJsonDocument>
+ #include <QLocalServer>
+ #include <QLocalSocket>
++#include <QMetaObject>
+ #include <QProcess>
+ #include <QProcessEnvironment>
+ #include <QStandardPaths>
+ #include <QTimer>
+ #include <QUuid>
+-#include <QXmlStreamReader>
+ 
+ #include <algorithm>
+ 
+@@ -188,6 +190,7 @@ bool ScreenStreamPlugin::peerSupportsScreenStream() const
+ 
+ void ScreenStreamPlugin::connected()
+ {
++    m_stopping = false;
+     onConfigChanged();
+     if (!peerSupportsScreenStream()) {
+         return;
+@@ -342,7 +345,8 @@ void ScreenStreamPlugin::receivePacket(const NetworkPacket &np)
+             return;
+         }
+         if (m_stopping) {
+-            if (*parsedState == ScreenStreamProtocol::ScreenStreamSessionMachine::State::Stopped
++            if (*parsedState == ScreenStreamProtocol::ScreenStreamSessionMachine::State::Idle
++                || *parsedState == ScreenStreamProtocol::ScreenStreamSessionMachine::State::Stopped
+                 || *parsedState == ScreenStreamProtocol::ScreenStreamSessionMachine::State::Error) {
+                 m_stopping = false;
+             } else {
+@@ -955,66 +959,87 @@ void ScreenStreamPlugin::claimBluetoothForScreencast(bool forceManual)
+     if (!device()) {
+         return;
+     }
+-    const QString path = QStringLiteral("/modules/kdeconnect/devices/%1/btaudioswitch").arg(device()->id());
+-    QDBusInterface btIface(
+-        QStringLiteral("org.kde.kdeconnect"),
+-        path,
+-        QStringLiteral("org.kde.kdeconnect.device.btaudioswitch"),
+-        QDBusConnection::sessionBus());
+-    if (btIface.isValid()) {
+-        const QStringList macs = btIface.property("allowedHeadsetMacs").toStringList();
++    if (KdeConnectPlugin *btPlugin = device()->plugin(QStringLiteral("kdeconnect_btaudioswitch"))) {
++        const QStringList macs = btPlugin->property("allowedHeadsetMacs").toStringList();
+         for (const QString &mac : macs) {
+             if (mac.isEmpty()) {
+                 continue;
+             }
+-            btIface.asyncCall(QStringLiteral("claimHeadset"), mac, QStringLiteral("manual"));
++            QMetaObject::invokeMethod(btPlugin,
++                                      "claimHeadset",
++                                      Qt::DirectConnection,
++                                      Q_ARG(QString, mac),
++                                      Q_ARG(QString, QStringLiteral("manual")));
+             if (!m_claimedBtMacs.contains(mac)) {
+                 m_claimedBtMacs.append(mac);
+             }
+         }
+     }
+ 
+-    const QString phonePath = !m_suspendedPhoneBluezPath.isEmpty()
+-        ? m_suspendedPhoneBluezPath
+-        : discoverPairedPhoneBluezPath();
+-    if (!phonePath.isEmpty()) {
+-        m_suspendedPhoneBluezPath = phonePath;
+-        setPhoneBluezCardProfile(phonePath, true);
+-        QDBusMessage connA2dp = QDBusMessage::createMethodCall(
+-            QStringLiteral("org.bluez"),
+-            phonePath,
+-            QStringLiteral("org.bluez.Device1"),
+-            QStringLiteral("ConnectProfile"));
+-        connA2dp << a2dpSourceUuid();
+-        QDBusConnection::systemBus().asyncCall(connA2dp);
+-
+-        // Keep A2DP linked so Android silences its speaker, while muting PC A2DP loopback
+-        // in PipeWire so only the 48 kHz stereo Wi-Fi screencast plays on desktop.
+-        setPhoneBluezA2dpInputMuted(phonePath, true);
+-        for (const int delayMs : {500, 1500}) {
+-            QTimer::singleShot(delayMs, this, [this]() {
+-                if (!m_suspendedPhoneBluezPath.isEmpty() && m_sessionAudioEnabled && m_audioReason != QLatin1String("call_active")) {
+-                    setPhoneBluezA2dpInputMuted(m_suspendedPhoneBluezPath, true);
+-                }
+-            });
++    if (!m_suspendedPhoneBluezPath.isEmpty()) {
++        applyClaimedPhoneBluezPath(m_suspendedPhoneBluezPath);
++        return;
++    }
++
++    const quint64 gen = ++m_bluezOpGeneration;
++    QPointer<ScreenStreamPlugin> guard(this);
++    discoverPairedPhoneBluezPathAsync([guard, gen](const QString &phonePath) {
++        if (!guard || guard->m_bluezOpGeneration != gen || guard->m_stopping || !guard->m_sessionAudioEnabled
++            || guard->m_audioReason == QLatin1String("call_active") || phonePath.isEmpty()) {
++            return;
+         }
++        guard->applyClaimedPhoneBluezPath(phonePath);
++    });
++}
++
++void ScreenStreamPlugin::applyClaimedPhoneBluezPath(const QString &phonePath)
++{
++    if (phonePath.isEmpty()) {
++        return;
++    }
++    m_suspendedPhoneBluezPath = phonePath;
++    setPhoneBluezCardProfile(phonePath, true);
++    // Keep already-connected A2DP linked so Android silences its speaker, while muting PC A2DP
++    // loopback in PipeWire so only the 48 kHz stereo Wi-Fi screencast plays on desktop.
++    setPhoneBluezA2dpInputMuted(phonePath, true);
++    const quint64 gen = m_bluezOpGeneration;
++    QPointer<ScreenStreamPlugin> guard(this);
++    for (const int delayMs : {500, 1500}) {
++        QTimer::singleShot(delayMs, this, [guard, gen, phonePath]() {
++            if (guard && guard->m_bluezOpGeneration == gen && guard->m_suspendedPhoneBluezPath == phonePath
++                && guard->m_sessionAudioEnabled && guard->m_audioReason != QLatin1String("call_active")) {
++                guard->setPhoneBluezA2dpInputMuted(phonePath, true);
++            }
++        });
+     }
+ }
+ 
+ void ScreenStreamPlugin::releaseClaimedBluetooth()
+ {
++    ++m_bluezOpGeneration;
+     if (!m_claimedBtMacs.isEmpty() && device()) {
+         const QStringList toRelease = m_claimedBtMacs;
+         m_claimedBtMacs.clear();
+-        const QString path = QStringLiteral("/modules/kdeconnect/devices/%1/btaudioswitch").arg(device()->id());
+-        QDBusInterface btIface(
+-            QStringLiteral("org.kde.kdeconnect"),
+-            path,
+-            QStringLiteral("org.kde.kdeconnect.device.btaudioswitch"),
+-            QDBusConnection::sessionBus());
+-        if (btIface.isValid()) {
++        if (KdeConnectPlugin *btPlugin = device()->plugin(QStringLiteral("kdeconnect_btaudioswitch"))) {
+             for (const QString &mac : toRelease) {
+-                btIface.call(QDBus::NoBlock, QStringLiteral("releaseHeadset"), mac);
++                QMetaObject::invokeMethod(btPlugin, "releaseHeadset", Qt::DirectConnection, Q_ARG(QString, mac));
++            }
++        }
++    }
++
++    if (m_pactlListProc) {
++        m_pactlListProc->kill();
++        m_pactlListProc->deleteLater();
++        m_pactlListProc = nullptr;
++    }
++
++    if (!m_mutedSinkInputIds.isEmpty()) {
++        const QString pactlExe = QStandardPaths::findExecutable(QStringLiteral("pactl"));
++        const QStringList ids = m_mutedSinkInputIds;
++        m_mutedSinkInputIds.clear();
++        if (!pactlExe.isEmpty()) {
++            for (const QString &id : ids) {
++                QProcess::startDetached(pactlExe, {QStringLiteral("set-sink-input-mute"), id, QStringLiteral("0")});
+             }
+         }
+     }
+@@ -1023,115 +1048,89 @@ void ScreenStreamPlugin::releaseClaimedBluetooth()
+         const QString phonePath = m_suspendedPhoneBluezPath;
+         m_suspendedPhoneBluezPath.clear();
+         setPhoneBluezCardProfile(phonePath, true);
+-        setPhoneBluezA2dpInputMuted(phonePath, false);
+-        QDBusMessage connA2dp = QDBusMessage::createMethodCall(
+-            QStringLiteral("org.bluez"),
+-            phonePath,
+-            QStringLiteral("org.bluez.Device1"),
+-            QStringLiteral("ConnectProfile"));
+-        connA2dp << a2dpSourceUuid();
+-        QDBusConnection::systemBus().asyncCall(connA2dp);
+-
+-        QDBusMessage connDev = QDBusMessage::createMethodCall(
+-            QStringLiteral("org.bluez"),
+-            phonePath,
+-            QStringLiteral("org.bluez.Device1"),
+-            QStringLiteral("Connect"));
+-        QDBusConnection::systemBus().asyncCall(connDev);
++        if (!m_stopping) {
++            setPhoneBluezA2dpInputMuted(phonePath, false);
++        }
+     }
+ }
+ 
+-QString ScreenStreamPlugin::discoverPairedPhoneBluezPath() const
++void ScreenStreamPlugin::discoverPairedPhoneBluezPathAsync(std::function<void(const QString &)> onResolved)
+ {
+     QDBusConnection sysBus = QDBusConnection::systemBus();
+-    if (!sysBus.isConnected()) {
+-        return {};
++    if (!sysBus.isConnected() || !device()) {
++        onResolved(QString());
++        return;
+     }
+ 
+-    const QString devName = device() ? device()->name().trimmed() : QString();
+-    QString bestPath;
+-    int bestScore = 0;
+-    int candidateCount = 0;
+-
+-    for (int idx = 0; idx < 4; ++idx) {
+-        const QString adapterPath = QStringLiteral("/org/bluez/hci%1").arg(idx);
+-        QDBusMessage introMsg = QDBusMessage::createMethodCall(
+-            QStringLiteral("org.bluez"),
+-            adapterPath,
+-            QStringLiteral("org.freedesktop.DBus.Introspectable"),
+-            QStringLiteral("Introspect"));
+-        const QDBusReply<QString> introReply = sysBus.call(introMsg, QDBus::Block, 300);
+-        if (!introReply.isValid()) {
+-            continue;
+-        }
+-
+-        QXmlStreamReader xml(introReply.value());
+-        while (!xml.atEnd()) {
+-            xml.readNext();
+-            if (!xml.isStartElement() || xml.name() != QLatin1String("node")) {
+-                continue;
+-            }
+-            const QString childName = xml.attributes().value(QLatin1String("name")).toString();
+-            if (!childName.startsWith(QLatin1String("dev_"))) {
+-                continue;
+-            }
+-            const QString candidatePath = adapterPath + QLatin1Char('/') + childName;
+-            QDBusMessage propsMsg = QDBusMessage::createMethodCall(
+-                QStringLiteral("org.bluez"),
+-                candidatePath,
+-                QStringLiteral("org.freedesktop.DBus.Properties"),
+-                QStringLiteral("GetAll"));
+-            propsMsg << QStringLiteral("org.bluez.Device1");
+-            const QDBusReply<QVariantMap> propsReply = sysBus.call(propsMsg, QDBus::Block, 300);
+-            if (!propsReply.isValid()) {
+-                continue;
+-            }
+-
+-            const QVariantMap props = propsReply.value();
+-            if (!props.value(QStringLiteral("Paired")).toBool()) {
+-                continue;
+-            }
+-            const QStringList uuids = props.value(QStringLiteral("UUIDs")).toStringList();
+-            const QString icon = props.value(QStringLiteral("Icon")).toString();
+-            const bool isPhoneGateway = uuids.contains(a2dpSourceUuid(), Qt::CaseInsensitive)
+-                || uuids.contains(hfpAgUuid(), Qt::CaseInsensitive)
+-                || icon == QLatin1String("phone");
+-            if (!isPhoneGateway) {
+-                continue;
+-            }
+-
+-            ++candidateCount;
+-            const QString btName = props.value(QStringLiteral("Name")).toString().trimmed();
+-            const QString btAlias = props.value(QStringLiteral("Alias")).toString().trimmed();
+-            const bool connected = props.value(QStringLiteral("Connected")).toBool();
+-            const bool nameMatches = !devName.isEmpty()
+-                && ((!btName.isEmpty()
+-                     && (btName.compare(devName, Qt::CaseInsensitive) == 0 || devName.contains(btName, Qt::CaseInsensitive)
+-                         || btName.contains(devName, Qt::CaseInsensitive)))
+-                    || (!btAlias.isEmpty()
+-                        && (btAlias.compare(devName, Qt::CaseInsensitive) == 0 || devName.contains(btAlias, Qt::CaseInsensitive)
+-                            || btAlias.contains(devName, Qt::CaseInsensitive))));
+-
+-            int score = 1;
+-            if (nameMatches && connected) {
+-                score = 4;
+-            } else if (nameMatches) {
+-                score = 3;
+-            } else if (connected) {
+-                score = 2;
+-            }
++    const QString devName = device()->name().trimmed();
++    if (devName.isEmpty()) {
++        onResolved(QString());
++        return;
++    }
+ 
+-            if (score > bestScore) {
+-                bestScore = score;
+-                bestPath = candidatePath;
++    QDBusMessage msg = QDBusMessage::createMethodCall(
++        QStringLiteral("org.bluez"),
++        QStringLiteral("/"),
++        QStringLiteral("org.freedesktop.DBus.ObjectManager"),
++        QStringLiteral("GetManagedObjects"));
++    QDBusPendingCall call = sysBus.asyncCall(msg, 1000);
++    auto *watcher = new QDBusPendingCallWatcher(call, this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [devName, cb = std::move(onResolved)](QDBusPendingCallWatcher *w) {
++        QString matchedPath;
++        const QDBusMessage reply = w->reply();
++        if (reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty()) {
++            const QDBusArgument topArg = reply.arguments().constFirst().value<QDBusArgument>();
++            if (topArg.currentType() == QDBusArgument::MapType) {
++                topArg.beginMap();
++                while (!topArg.atEnd()) {
++                    topArg.beginMapEntry();
++                    QDBusObjectPath objPath;
++                    topArg >> objPath;
++                    topArg.beginMap();
++                    while (!topArg.atEnd()) {
++                        topArg.beginMapEntry();
++                        QString ifaceName;
++                        QVariantMap props;
++                        topArg >> ifaceName >> props;
++                        topArg.endMapEntry();
++
++                        if (ifaceName != QLatin1String("org.bluez.Device1")) {
++                            continue;
++                        }
++                        if (!props.value(QStringLiteral("Paired")).toBool() || !props.value(QStringLiteral("Connected")).toBool()) {
++                            continue;
++                        }
++                        const QStringList uuids = props.value(QStringLiteral("UUIDs")).toStringList();
++                        const QString icon = props.value(QStringLiteral("Icon")).toString();
++                        const bool isPhoneGateway = uuids.contains(a2dpSourceUuid(), Qt::CaseInsensitive)
++                            || uuids.contains(hfpAgUuid(), Qt::CaseInsensitive)
++                            || icon == QLatin1String("phone");
++                        if (!isPhoneGateway) {
++                            continue;
++                        }
++                        const QString btName = props.value(QStringLiteral("Name")).toString().trimmed();
++                        const QString btAlias = props.value(QStringLiteral("Alias")).toString().trimmed();
++                        const bool exactName = (!btName.isEmpty() && btName.compare(devName, Qt::CaseInsensitive) == 0)
++                            || (!btAlias.isEmpty() && btAlias.compare(devName, Qt::CaseInsensitive) == 0);
++                        const bool partialName = (!btName.isEmpty()
++                                                  && (devName.contains(btName, Qt::CaseInsensitive) || btName.contains(devName, Qt::CaseInsensitive)))
++                            || (!btAlias.isEmpty()
++                                && (devName.contains(btAlias, Qt::CaseInsensitive) || btAlias.contains(devName, Qt::CaseInsensitive)));
++                        if (exactName) {
++                            matchedPath = objPath.path();
++                        } else if (partialName && matchedPath.isEmpty()) {
++                            matchedPath = objPath.path();
++                        }
++                    }
++                    topArg.endMap();
++                    topArg.endMapEntry();
++                }
++                topArg.endMap();
+             }
+         }
+-    }
+-
+-    if (bestScore >= 2 || candidateCount == 1) {
+-        return bestPath;
+-    }
+-    return {};
++        w->deleteLater();
++        cb(matchedPath);
++    });
+ }
+ 
+ void ScreenStreamPlugin::setPhoneBluezCardProfile(const QString &bluezDevPath, bool enableAudioGateway) const
+@@ -1153,7 +1152,7 @@ void ScreenStreamPlugin::setPhoneBluezCardProfile(const QString &bluezDevPath, b
+     QProcess::startDetached(pactlExe, {QStringLiteral("set-card-profile"), cardName, profile});
+ }
+ 
+-void ScreenStreamPlugin::setPhoneBluezA2dpInputMuted(const QString &bluezDevPath, bool muted) const
++void ScreenStreamPlugin::setPhoneBluezA2dpInputMuted(const QString &bluezDevPath, bool muted)
+ {
+     const qsizetype devIdx = bluezDevPath.lastIndexOf(QLatin1String("/dev_"));
+     if (devIdx < 0) {
+@@ -1171,72 +1170,117 @@ void ScreenStreamPlugin::setPhoneBluezA2dpInputMuted(const QString &bluezDevPath
+         return;
+     }
+ 
+-    QProcess listProc;
++    if (m_pactlListProc) {
++        m_pactlListProc->kill();
++        m_pactlListProc->deleteLater();
++        m_pactlListProc = nullptr;
++    }
++
++    auto *listProc = new QProcess(this);
++    m_pactlListProc = listProc;
+     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+     env.insert(QStringLiteral("LC_ALL"), QStringLiteral("C"));
+-    listProc.setProcessEnvironment(env);
+-    listProc.start(pactlExe, {QStringLiteral("list"), QStringLiteral("sink-inputs")});
+-    if (!listProc.waitForFinished(500) || listProc.exitCode() != 0) {
+-        return;
+-    }
++    listProc->setProcessEnvironment(env);
+ 
+-    const QString inputPrefix = QStringLiteral("bluez_input.") + macUnderscored;
+-    const QString addrTarget = QStringLiteral("api.bluez5.address = \"") + macColon + QLatin1Char('"');
+-    const QString output = QString::fromUtf8(listProc.readAllStandardOutput());
+-    const QStringList lines = output.split(QLatin1Char('\n'));
++    QPointer<QProcess> procGuard(listProc);
++    QTimer::singleShot(1500, listProc, [procGuard]() {
++        if (procGuard && procGuard->state() != QProcess::NotRunning) {
++            procGuard->kill();
++        }
++    });
+ 
+-    QString currentId;
+-    bool matchesMac = false;
+-    bool isA2dpSource = false;
++    connect(listProc,
++            &QProcess::finished,
++            this,
++            [this, listProc, pactlExe, macUnderscored, macColon, muted](int exitCode, QProcess::ExitStatus exitStatus) {
++                if (m_pactlListProc == listProc) {
++                    m_pactlListProc = nullptr;
++                }
++                const QString output = (exitStatus == QProcess::NormalExit && exitCode == 0)
++                    ? QString::fromUtf8(listProc->readAllStandardOutput())
++                    : QString();
++                listProc->deleteLater();
++                if (output.isEmpty()) {
++                    return;
++                }
+ 
+-    auto flushBlock = [&]() {
+-        if (!currentId.isEmpty() && matchesMac && isA2dpSource) {
+-            QProcess::startDetached(
+-                pactlExe,
+-                {QStringLiteral("set-sink-input-mute"), currentId, muted ? QStringLiteral("1") : QStringLiteral("0")});
+-        }
+-    };
++                const QString inputPrefix = QStringLiteral("bluez_input.") + macUnderscored;
++                const QString addrTarget = QStringLiteral("api.bluez5.address = \"") + macColon + QLatin1Char('"');
++                const QStringList lines = output.split(QLatin1Char('\n'));
++
++                QString currentId;
++                bool matchesMac = false;
++                bool isA2dpSource = false;
++
++                auto flushBlock = [&]() {
++                    if (!currentId.isEmpty() && matchesMac && isA2dpSource) {
++                        QProcess::startDetached(
++                            pactlExe,
++                            {QStringLiteral("set-sink-input-mute"), currentId, muted ? QStringLiteral("1") : QStringLiteral("0")});
++                        if (muted) {
++                            if (!m_mutedSinkInputIds.contains(currentId)) {
++                                m_mutedSinkInputIds.append(currentId);
++                            }
++                        } else {
++                            m_mutedSinkInputIds.removeAll(currentId);
++                        }
++                    }
++                };
++
++                for (const QString &rawLine : lines) {
++                    const QString line = rawLine.trimmed();
++                    if (line.startsWith(QLatin1String("Sink Input #"))) {
++                        flushBlock();
++                        currentId = line.mid(12).trimmed();
++                        matchesMac = false;
++                        isA2dpSource = false;
++                        continue;
++                    }
++                    if (currentId.isEmpty()) {
++                        continue;
++                    }
++                    if (line.contains(inputPrefix, Qt::CaseInsensitive) || line.contains(addrTarget, Qt::CaseInsensitive)) {
++                        matchesMac = true;
++                    }
++                    if (line.contains(QLatin1String("api.bluez5.profile = \"a2dp-source\""))
++                        || line.contains(QLatin1String("api.bluez5.a2dp.source"))) {
++                        isA2dpSource = true;
++                    }
++                }
++                flushBlock();
++            });
+ 
+-    for (const QString &rawLine : lines) {
+-        const QString line = rawLine.trimmed();
+-        if (line.startsWith(QLatin1String("Sink Input #"))) {
+-            flushBlock();
+-            currentId = line.mid(12).trimmed();
+-            matchesMac = false;
+-            isA2dpSource = false;
+-            continue;
+-        }
+-        if (currentId.isEmpty()) {
+-            continue;
+-        }
+-        if (line.contains(inputPrefix, Qt::CaseInsensitive) || line.contains(addrTarget, Qt::CaseInsensitive)) {
+-            matchesMac = true;
+-        }
+-        if (line.contains(QLatin1String("api.bluez5.profile = \"a2dp-source\""))
+-            || line.contains(QLatin1String("api.bluez5.a2dp.source"))) {
+-            isA2dpSource = true;
+-        }
+-    }
+-    flushBlock();
++    listProc->start(pactlExe, {QStringLiteral("list"), QStringLiteral("sink-inputs")});
+ }
+ 
+ void ScreenStreamPlugin::activatePhoneBluetoothCallGateway()
+ {
+-    const QString phonePath = !m_suspendedPhoneBluezPath.isEmpty()
+-        ? m_suspendedPhoneBluezPath
+-        : discoverPairedPhoneBluezPath();
+-    if (phonePath.isEmpty()) {
++    auto applyGateway = [this](const QString &phonePath) {
++        if (phonePath.isEmpty()) {
++            return;
++        }
++        setPhoneBluezCardProfile(phonePath, true);
++        setPhoneBluezA2dpInputMuted(phonePath, false);
++        QDBusMessage connHfp = QDBusMessage::createMethodCall(
++            QStringLiteral("org.bluez"),
++            phonePath,
++            QStringLiteral("org.bluez.Device1"),
++            QStringLiteral("ConnectProfile"));
++        connHfp << hfpAgUuid();
++        QDBusConnection::systemBus().asyncCall(connHfp);
++    };
++
++    if (!m_suspendedPhoneBluezPath.isEmpty()) {
++        applyGateway(m_suspendedPhoneBluezPath);
+         return;
+     }
+-    setPhoneBluezCardProfile(phonePath, true);
+-    setPhoneBluezA2dpInputMuted(phonePath, false);
+-    QDBusMessage connHfp = QDBusMessage::createMethodCall(
+-        QStringLiteral("org.bluez"),
+-        phonePath,
+-        QStringLiteral("org.bluez.Device1"),
+-        QStringLiteral("ConnectProfile"));
+-    connHfp << hfpAgUuid();
+-    QDBusConnection::systemBus().asyncCall(connHfp);
++    const quint64 gen = ++m_bluezOpGeneration;
++    QPointer<ScreenStreamPlugin> guard(this);
++    discoverPairedPhoneBluezPathAsync([guard, gen, applyGateway](const QString &phonePath) {
++        if (guard && guard->m_bluezOpGeneration == gen && !phonePath.isEmpty()) {
++            applyGateway(phonePath);
++        }
++    });
+ }
+ 
+ int ScreenStreamPlugin::audioChannelsForCodec(const QString &audioCodec)
+diff --git a/plugins/screenstream/screenstreamplugin.h b/plugins/screenstream/screenstreamplugin.h
+index 51ada8e39f43152425a0ddc55b153f48e957b837..b27429d31b79f71693498ebdc4805bd38878ce5a 100644
+--- a/plugins/screenstream/screenstreamplugin.h
++++ b/plugins/screenstream/screenstreamplugin.h
+@@ -11,6 +11,9 @@
+ #include <QPointer>
+ #include <QSharedPointer>
+ #include <QString>
++#include <QStringList>
++
++#include <functional>
+ 
+ #include <core/kdeconnectplugin.h>
+ 
+@@ -106,9 +109,10 @@ private:
+     void flushPendingFrames();
+     void claimBluetoothForScreencast(bool forceManual = false);
+     void releaseClaimedBluetooth();
+-    QString discoverPairedPhoneBluezPath() const;
++    void discoverPairedPhoneBluezPathAsync(std::function<void(const QString &)> onResolved);
++    void applyClaimedPhoneBluezPath(const QString &phonePath);
+     void setPhoneBluezCardProfile(const QString &bluezDevPath, bool enableAudioGateway) const;
+-    void setPhoneBluezA2dpInputMuted(const QString &bluezDevPath, bool muted) const;
++    void setPhoneBluezA2dpInputMuted(const QString &bluezDevPath, bool muted);
+     void activatePhoneBluetoothCallGateway();
+     static int audioChannelsForCodec(const QString &audioCodec);
+ 
+@@ -119,6 +123,7 @@ private:
+     QLocalServer *m_localServer = nullptr;
+     QPointer<QLocalSocket> m_viewerSocket;
+     QProcess *m_viewerProcess = nullptr;
++    QPointer<QProcess> m_pactlListProc;
+     QTimer *m_reconnectTimer = nullptr;
+ 
+     QString m_socketPath;
+@@ -150,4 +155,6 @@ private:
+     QList<QByteArray> m_pendingViewerFrames;
+     QStringList m_claimedBtMacs;
+     QString m_suspendedPhoneBluezPath;
++    QStringList m_mutedSinkInputIds;
++    quint64 m_bluezOpGeneration = 0;
+ };
+diff --git a/plugins/screenstream/viewer/gstvideodecoder.cpp b/plugins/screenstream/viewer/gstvideodecoder.cpp
+index 63da3b1076d6d651c596c793233ff2ad354dfad0..6e4a0c5904ca56c23f48bc6b1646180e65d42373 100644
+--- a/plugins/screenstream/viewer/gstvideodecoder.cpp
++++ b/plugins/screenstream/viewer/gstvideodecoder.cpp
+@@ -8,9 +8,12 @@
+ 
+ #include <QMetaObject>
+ #include <QPointer>
++#include <QTimer>
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <cstring>
++#include <limits>
+ 
+ #include <gst/app/gstappsink.h>
+ #include <gst/app/gstappsrc.h>
+@@ -23,10 +26,41 @@ struct ScreenStreamVideoDecoder::Private {
+     GstElement *appsrc = nullptr;
+     GstElement *videoconvert = nullptr;
+     GstElement *appsink = nullptr;
++    QTimer *busTimer = nullptr;
+     gulong decodebinPadSignal = 0;
+     GstElement *decodebin = nullptr;
+     std::atomic_bool alive{true};
+     bool initialized = false;
++    bool errorReported = false;
++
++    void drainBusMessages()
++    {
++        if (!pipeline || !q) {
++            return;
++        }
++        GstBus *bus = gst_element_get_bus(pipeline);
++        if (!bus) {
++            return;
++        }
++        while (GstMessage *msg = gst_bus_pop(bus)) {
++            if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_ERROR && !errorReported) {
++                GError *gerr = nullptr;
++                gchar *debug = nullptr;
++                gst_message_parse_error(msg, &gerr, &debug);
++                const QString text = gerr ? QString::fromUtf8(gerr->message) : QStringLiteral("GStreamer video pipeline error");
++                if (gerr) {
++                    g_error_free(gerr);
++                }
++                if (debug) {
++                    g_free(debug);
++                }
++                errorReported = true;
++                Q_EMIT q->decoderError(text);
++            }
++            gst_message_unref(msg);
++        }
++        gst_object_unref(bus);
++    }
+ 
+     static void onDecodebinPadAdded(GstElement * /*src*/, GstPad *newPad, gpointer userData)
+     {
+@@ -184,6 +218,10 @@ bool ScreenStreamVideoDecoder::initialize(QString *errorOut)
+                  GST_FORMAT_TIME,
+                  "stream-type",
+                  GST_APP_STREAM_TYPE_STREAM,
++                 "block",
++                 FALSE,
++                 "leaky-type",
++                 2,
+                  "max-bytes",
+                  static_cast<guint64>(2U * 1024U * 1024U),
+                  "caps",
+@@ -237,6 +275,16 @@ bool ScreenStreamVideoDecoder::initialize(QString *errorOut)
+         return false;
+     }
+ 
++    d->errorReported = false;
++    if (!d->busTimer) {
++        d->busTimer = new QTimer(this);
++        d->busTimer->setInterval(250);
++        connect(d->busTimer, &QTimer::timeout, this, [this]() {
++            d->drainBusMessages();
++        });
++    }
++    d->busTimer->start();
++
+     d->initialized = true;
+     return true;
+ }
+@@ -245,6 +293,9 @@ void ScreenStreamVideoDecoder::shutdown()
+ {
+     d->alive.store(false);
+     d->initialized = false;
++    if (d->busTimer) {
++        d->busTimer->stop();
++    }
+ 
+     if (d->decodebin && d->decodebinPadSignal != 0) {
+         g_signal_handler_disconnect(d->decodebin, d->decodebinPadSignal);
+@@ -270,6 +321,10 @@ bool ScreenStreamVideoDecoder::pushAccessUnit(const QByteArray &annexB, quint64
+     if (!d->initialized || !d->appsrc || annexB.isEmpty()) {
+         return false;
+     }
++    d->drainBusMessages();
++    if (d->errorReported) {
++        return false;
++    }
+ 
+     GstBuffer *buf = gst_buffer_new_allocate(nullptr, static_cast<gsize>(annexB.size()), nullptr);
+     if (!buf) {
+@@ -284,7 +339,8 @@ bool ScreenStreamVideoDecoder::pushAccessUnit(const QByteArray &annexB, quint64
+     std::memcpy(map.data, annexB.constData(), static_cast<size_t>(annexB.size()));
+     gst_buffer_unmap(buf, &map);
+ 
+-    GST_BUFFER_PTS(buf) = static_cast<GstClockTime>(ptsUs) * 1000ULL;
++    constexpr quint64 kMaxPtsUs = std::numeric_limits<guint64>::max() / 1000ULL;
++    GST_BUFFER_PTS(buf) = static_cast<GstClockTime>(std::min(ptsUs, kMaxPtsUs)) * 1000ULL;
+     GST_BUFFER_DTS(buf) = GST_CLOCK_TIME_NONE;
+     if (isKeyframe) {
+         GST_BUFFER_FLAG_UNSET(buf, GST_BUFFER_FLAG_DELTA_UNIT);
+@@ -293,5 +349,10 @@ bool ScreenStreamVideoDecoder::pushAccessUnit(const QByteArray &annexB, quint64
+     }
+ 
+     const GstFlowReturn ret = gst_app_src_push_buffer(GST_APP_SRC(d->appsrc), buf);
++    d->drainBusMessages();
++    if (ret != GST_FLOW_OK && ret != GST_FLOW_FLUSHING && !d->errorReported) {
++        d->errorReported = true;
++        Q_EMIT decoderError(QStringLiteral("GStreamer video pipeline stopped accepting frames (flow=%1)").arg(static_cast<int>(ret)));
++    }
+     return ret == GST_FLOW_OK;
+ }
+diff --git a/plugins/screenstream/viewer/pcmplayer.cpp b/plugins/screenstream/viewer/pcmplayer.cpp
+index 7a51ece133c085197e268164c554f3650e917646..8d068414054f64bbfcae41163ecee89f472b2322 100644
+--- a/plugins/screenstream/viewer/pcmplayer.cpp
++++ b/plugins/screenstream/viewer/pcmplayer.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include "../screenstreamprotocol.h"
+ 
++#include <QElapsedTimer>
++
+ #include <algorithm>
+ #include <cstring>
+ #include <limits>
+@@ -20,6 +22,7 @@ namespace
+ inline constexpr qsizetype kMaxBufferBytes = 30720; // 160 ms of 48 kHz stereo s16le
+ inline constexpr guint64 kMaxQueueTimeNs = 160000000ULL;
+ inline constexpr guint64 kMinThresholdTimeNs = 40000000ULL;
++inline constexpr qint64 kRestartBackoffMs = 1000;
+ 
+ void setInt64PropertyIfPresent(GstElement *elem, const char *name, gint64 value)
+ {
+@@ -35,8 +38,31 @@ struct PcmPlayer::Private {
+     int sampleRate = 48000;
+     int channels = 2;
+     ScreenStreamProtocol::PcmTimestampTracker ptsTracker{48000, 2};
++    QElapsedTimer retryClock;
++    bool retryBackoffActive = false;
+     bool muted = false;
+     bool unavailable = false;
++
++    bool drainBusHasFatalError() const
++    {
++        if (!pipeline) {
++            return false;
++        }
++        GstBus *bus = gst_element_get_bus(pipeline);
++        if (!bus) {
++            return false;
++        }
++        bool fatal = false;
++        while (GstMessage *msg = gst_bus_pop(bus)) {
++            const GstMessageType mtype = GST_MESSAGE_TYPE(msg);
++            if (mtype == GST_MESSAGE_ERROR || mtype == GST_MESSAGE_EOS) {
++                fatal = true;
++            }
++            gst_message_unref(msg);
++        }
++        gst_object_unref(bus);
++        return fatal;
++    }
+ };
+ 
+ PcmPlayer::PcmPlayer(QObject *parent)
+@@ -168,7 +194,21 @@ void PcmPlayer::writePcm(const QByteArray &pcmBytes)
+ {
+     const qsizetype frameBytes = static_cast<qsizetype>(d->channels) * 2;
+     const qsizetype aligned = (frameBytes > 0) ? (pcmBytes.size() - (pcmBytes.size() % frameBytes)) : 0;
+-    if (d->muted || aligned <= 0 || !ensureStarted()) {
++    if (d->muted || aligned <= 0) {
++        return;
++    }
++    if (d->pipeline && d->drainBusHasFatalError()) {
++        stop();
++        d->retryClock.restart();
++        d->retryBackoffActive = true;
++    }
++    if (d->retryBackoffActive) {
++        if (d->retryClock.elapsed() < kRestartBackoffMs) {
++            return;
++        }
++        d->retryBackoffActive = false;
++    }
++    if (!ensureStarted()) {
+         return;
+     }
+ 
+@@ -196,7 +236,12 @@ void PcmPlayer::writePcm(const QByteArray &pcmBytes)
+         GST_BUFFER_FLAG_SET(buf, GST_BUFFER_FLAG_DISCONT);
+     }
+ 
+-    gst_app_src_push_buffer(GST_APP_SRC(d->appsrc), buf);
++    const GstFlowReturn ret = gst_app_src_push_buffer(GST_APP_SRC(d->appsrc), buf);
++    if (ret != GST_FLOW_OK && ret != GST_FLOW_FLUSHING) {
++        stop();
++        d->retryClock.restart();
++        d->retryBackoffActive = true;
++    }
+ }
+ 
+ void PcmPlayer::setMuted(bool muted)
+diff --git a/plugins/screenstream/viewer/viewerwindow.cpp b/plugins/screenstream/viewer/viewerwindow.cpp
+index 3ee237acc64999a81222f389658a19394192ff88..c02aff8c0d8c96e3b3dc92749a6b9c6be09f4b64 100644
+--- a/plugins/screenstream/viewer/viewerwindow.cpp
++++ b/plugins/screenstream/viewer/viewerwindow.cpp
+@@ -581,7 +581,9 @@ void ViewerWindow::updateBannerAndInputGate()
+     }
+     if (!m_audioAvailable && m_audioReason == QLatin1String("call_active")) {
+         notices << i18n("Screencast audio paused while a phone or VoIP call is active.");
+-    } else if (!m_audioAvailable && !m_audioReason.isEmpty() && !m_bluetoothAudioMode && m_audioReason != QLatin1String("bluetooth_routed")) {
++    } else if (!m_audioAvailable && !m_audioReason.isEmpty() && !m_bluetoothAudioMode
++               && m_audioReason != QLatin1String("bluetooth_routed")
++               && m_audioReason != QLatin1String("disabled_by_user")) {
+         notices << i18n("Audio unavailable: %1", m_audioReason);
+     }
+     if (!allowInput && m_sessionActive) {
+@@ -826,45 +828,50 @@ void ViewerWindow::onSocketReadyRead()
+     if (m_closing || !m_socket) {
+         return;
+     }
+-    const QByteArray bytes = m_socket->readAll();
+-    if (bytes.isEmpty()) {
+-        return;
+-    }
+ 
+-    QList<ScreenStreamProtocol::ScreenStreamFrame> frames;
+-    if (!m_parser.feed(bytes, &frames)) {
+-        m_sessionActive = false;
+-        m_decoderError = m_parser.errorString();
+-        updateBannerAndInputGate();
+-        m_socket->close();
+-        return;
+-    }
++    while (!m_closing && m_socket && m_socket->bytesAvailable() > 0) {
++        const QByteArray bytes = m_socket->read(65536);
++        if (bytes.isEmpty()) {
++            break;
++        }
+ 
+-    for (const auto &frame : std::as_const(frames)) {
+-        const bool isProtected = (frame.flags & ScreenStreamProtocol::FlagProtectedContent) != 0;
+-        if (isProtected != m_protectedContentActive) {
+-            m_protectedContentActive = isProtected;
++        QList<ScreenStreamProtocol::ScreenStreamFrame> frames;
++        if (!m_parser.feed(bytes, &frames)) {
++            m_sessionActive = false;
++            m_decoderError = m_parser.errorString();
+             updateBannerAndInputGate();
++            m_socket->close();
++            return;
+         }
+ 
+-        switch (frame.kind) {
+-        case ScreenStreamProtocol::FrameKind::CodecConfig:
+-        case ScreenStreamProtocol::FrameKind::VideoAccessUnit: {
+-            if (m_decoder) {
+-                const bool isKey = (frame.kind == ScreenStreamProtocol::FrameKind::CodecConfig)
+-                    || ((frame.flags & ScreenStreamProtocol::FlagKeyframe) != 0);
+-                m_decoder->pushAccessUnit(frame.payload, frame.ptsUs, isKey);
++        for (const auto &frame : std::as_const(frames)) {
++            const bool isProtected = (frame.flags & ScreenStreamProtocol::FlagProtectedContent) != 0;
++            if (isProtected != m_protectedContentActive) {
++                m_protectedContentActive = isProtected;
++                updateBannerAndInputGate();
+             }
+-            break;
+-        }
+-        case ScreenStreamProtocol::FrameKind::AudioPcmChunk:
+-            if (m_audioPlayer && !m_bluetoothAudioMode) {
+-                m_audioPlayer->writePcm(frame.payload);
++
++            switch (frame.kind) {
++            case ScreenStreamProtocol::FrameKind::CodecConfig:
++            case ScreenStreamProtocol::FrameKind::VideoAccessUnit: {
++                if (m_decoder) {
++                    const bool isKey = (frame.kind == ScreenStreamProtocol::FrameKind::CodecConfig)
++                        || ((frame.flags & ScreenStreamProtocol::FlagKeyframe) != 0);
++                    if (!m_decoder->pushAccessUnit(frame.payload, frame.ptsUs, isKey) && m_decoderError.isEmpty()) {
++                        onDecoderError(i18n("Video decoder rejected incoming stream frame."));
++                    }
++                }
++                break;
++            }
++            case ScreenStreamProtocol::FrameKind::AudioPcmChunk:
++                if (m_audioPlayer && !m_bluetoothAudioMode) {
++                    m_audioPlayer->writePcm(frame.payload);
++                }
++                break;
++            case ScreenStreamProtocol::FrameKind::ControlEos:
++                onSocketDisconnected();
++                return;
+             }
+-            break;
+-        case ScreenStreamProtocol::FrameKind::ControlEos:
+-            onSocketDisconnected();
+-            return;
+         }
+     }
+ }

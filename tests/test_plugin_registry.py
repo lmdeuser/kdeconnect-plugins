@@ -95,8 +95,9 @@ class PluginRegistryTests(unittest.TestCase):
         self.assertIn("libQt6Widgets.so.6", script)
         self.assertIn("libQt6Network.so.6", script)
         self.assertIn("Qt6Multimedia", script)
-        self.assertIn("gst-inspect-1.0 appsrc h264parse avdec_h264 audioconvert audioresample autoaudiosink", script)
-        self.assertIn("pipewiresink", script)
+        for elem in ("appsrc", "h264parse", "avdec_h264", "audioconvert", "audioresample", "pulsesink", "autoaudiosink", "pipewiresink"):
+            self.assertIn(f"gst-inspect-1.0 --exists {elem} >/dev/null", script)
+        self.assertNotIn("gst-inspect-1.0 appsrc h264parse", script)
         self.assertIn("find /usr/lib /usr/lib64 -name kdeconnect_screenstream.so 2>/dev/null | head -n 1", script)
         self.assertNotIn("ldd ", script)
 

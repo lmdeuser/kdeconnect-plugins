@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Dmitriy Volkov <dennshield@duck.com>
 Date: Thu, 19 Nov 2026 20:55:54 +0500
-Subject: [PATCH 3/3] bt_audio_switch: defer automatic media claims while
+Subject: [PATCH 3/4] bt_audio_switch: defer automatic media claims while
  screencast audio is active
 
 

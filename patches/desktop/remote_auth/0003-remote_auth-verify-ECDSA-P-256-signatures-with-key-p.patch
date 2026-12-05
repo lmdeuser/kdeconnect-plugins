@@ -1,0 +1,1056 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dmitriy Volkov <dennshield@duck.com>
+Date: Sat, 5 Dec 2026 14:00:15 +0500
+Subject: [PATCH 3/4] remote_auth: verify ECDSA P-256 signatures with key
+ pinning, KCM, DevicePage, and async unlock result
+
+
+diff --git a/app/qml/DevicePage.qml b/app/qml/DevicePage.qml
+index b1e4cc3f6d1c0a8b4619fd73ae835c41df641b09..20e4709843425c424d67e1059afea012c61403a2 100644
+--- a/app/qml/DevicePage.qml
++++ b/app/qml/DevicePage.qml
+@@ -237,6 +237,26 @@ Kirigami.ScrollablePage {
+                 section: "control"
+                 device: root.currentDevice
+             },
++            PluginItem {
++                id: remoteAuthPlugin
++                readonly property QtObject remoteAuth: RemoteAuthDbusInterfaceFactory.create(root.currentDevice.id())
++                pluginName: "remoteauth"
++                iconNameOverride: "dialog-password"
++                name: i18n("Request biometric confirmation")
++                onClick: () => remoteAuth.requestApproval(i18n("Confirm desktop action"), 30000)
++                readonly property Connections resolutionWatcher: Connections {
++                    target: remoteAuthPlugin.remoteAuth
++                    function onChallengeResolvedProxy(challengeId, approved, reason) {
++                        showPassiveNotification(
++                            approved
++                                ? i18n("Biometric confirmation approved")
++                                : i18n("Biometric confirmation rejected: %1", reason)
++                        )
++                    }
++                }
++                section: "action"
++                device: root.currentDevice
++            },
+             PluginItem {
+                 readonly property var lockIface: LockDeviceDbusInterfaceFactory.create(root.currentDevice.id())
+                 pluginName: "lockdevice"
+diff --git a/dbusinterfaces/CMakeLists.txt b/dbusinterfaces/CMakeLists.txt
+index 622c506c265c813f71890f88e23a0010b5e4ee9c..423dcb3fa75fd15fa4f19c099654b5e9181315d0 100644
+--- a/dbusinterfaces/CMakeLists.txt
++++ b/dbusinterfaces/CMakeLists.txt
+@@ -42,6 +42,7 @@ geninterface(${PROJECT_SOURCE_DIR}/plugins/notifications/notification.h generate
+ geninterface(${PROJECT_SOURCE_DIR}/plugins/mprisremote/mprisremoteplugin.h generated/mprisremoteinterface)
+ geninterface(${PROJECT_SOURCE_DIR}/plugins/remotecontrol/remotecontrolplugin.h generated/remotecontrolinterface)
+ geninterface(${PROJECT_SOURCE_DIR}/plugins/lockdevice/lockdeviceplugin.h generated/lockdeviceinterface)
++geninterface(${PROJECT_SOURCE_DIR}/plugins/remote_auth/remoteauthplugin.h generated/remoteauthinterface)
+ geninterface(${PROJECT_SOURCE_DIR}/plugins/remotecommands/remotecommandsplugin.h generated/remotecommandsinterface)
+ geninterface(${PROJECT_SOURCE_DIR}/plugins/remotekeyboard/remotekeyboardplugin.h generated/remotekeyboardinterface)
+ geninterface(${PROJECT_SOURCE_DIR}/plugins/sms/smsplugin.h generated/smsinterface)
+diff --git a/dbusinterfaces/dbusinterfaces.cpp b/dbusinterfaces/dbusinterfaces.cpp
+index 40374c314434af2c5ec49b1e2b6809294738b70a..726f0b8798496f4ee65fd0c64542bc7fdb102c2b 100644
+--- a/dbusinterfaces/dbusinterfaces.cpp
++++ b/dbusinterfaces/dbusinterfaces.cpp
+@@ -132,6 +132,20 @@ LockDeviceDbusInterface::LockDeviceDbusInterface(const QString &id, QObject *par
+     Q_ASSERT(isValid());
+ }
+ 
++RemoteAuthDbusInterface::RemoteAuthDbusInterface(const QString &deviceId, QObject *parent)
++    : OrgKdeKdeconnectDeviceRemoteauthInterface(DaemonDbusInterface::activatedService(),
++                                                QLatin1String("/modules/kdeconnect/devices/%1/remoteauth").arg(deviceId),
++                                                QDBusConnection::sessionBus(),
++                                                parent)
++{
++    connect(this, &OrgKdeKdeconnectDeviceRemoteauthInterface::challengeResolved, this, &RemoteAuthDbusInterface::challengeResolvedProxy);
++    connect(this, &OrgKdeKdeconnectDeviceRemoteauthInterface::unlockAllowedChanged, this, &RemoteAuthDbusInterface::unlockAllowedChangedProxy);
++    connect(this,
++            &OrgKdeKdeconnectDeviceRemoteauthInterface::pinnedKeyFingerprintChanged,
++            this,
++            &RemoteAuthDbusInterface::pinnedKeyFingerprintChangedProxy);
++}
++
+ FindMyPhoneDeviceDbusInterface::FindMyPhoneDeviceDbusInterface(const QString &deviceId, QObject *parent)
+     : OrgKdeKdeconnectDeviceFindmyphoneInterface(DaemonDbusInterface::activatedService(),
+                                                  QLatin1String("/modules/kdeconnect/devices/%1/findmyphone").arg(deviceId),
+diff --git a/dbusinterfaces/dbusinterfaces.h b/dbusinterfaces/dbusinterfaces.h
+index 053e553fd1ba5ef9bd45f0ca95670a3b8520e429..352e688a840b419d3048739ebbdd963870b12d1d 100644
+--- a/dbusinterfaces/dbusinterfaces.h
++++ b/dbusinterfaces/dbusinterfaces.h
+@@ -22,6 +22,7 @@
+ #include "generated/mprisremoteinterface.h"
+ #include "generated/notificationinterface.h"
+ #include "generated/remotecommandsinterface.h"
++#include "generated/remoteauthinterface.h"
+ #include "generated/remotecontrolinterface.h"
+ #include "generated/remotekeyboardinterface.h"
+ #include "generated/remotesystemvolumeinterface.h"
+@@ -192,6 +193,20 @@ Q_SIGNALS:
+     void lockedChangedProxy(bool isLocked);
+ };
+ 
++class KDECONNECTDBUSINTERFACES_EXPORT RemoteAuthDbusInterface : public OrgKdeKdeconnectDeviceRemoteauthInterface
++{
++    Q_OBJECT
++    Q_PROPERTY(bool unlockAllowed READ unlockAllowed WRITE setUnlockAllowed NOTIFY unlockAllowedChangedProxy)
++    Q_PROPERTY(QString pinnedKeyFingerprint READ pinnedKeyFingerprint NOTIFY pinnedKeyFingerprintChangedProxy)
++public:
++    explicit RemoteAuthDbusInterface(const QString &deviceId, QObject *parent = nullptr);
++
++Q_SIGNALS:
++    void challengeResolvedProxy(const QString &challengeId, bool approved, const QString &reason);
++    void unlockAllowedChangedProxy(bool allowed);
++    void pinnedKeyFingerprintChangedProxy(const QString &fingerprint);
++};
++
+ class KDECONNECTDBUSINTERFACES_EXPORT FindMyPhoneDeviceDbusInterface : public OrgKdeKdeconnectDeviceFindmyphoneInterface
+ {
+     Q_OBJECT
+diff --git a/declarativeplugin/kdeconnectdeclarativeplugin.h b/declarativeplugin/kdeconnectdeclarativeplugin.h
+index c0ab263ec7b0956541fe0eb50de8102ed295a1f2..290c7593c970643e478f3a021c75ffc36bf40018 100644
+--- a/declarativeplugin/kdeconnectdeclarativeplugin.h
++++ b/declarativeplugin/kdeconnectdeclarativeplugin.h
+@@ -181,6 +181,14 @@ class LockDeviceDbusInterfaceForeign
+     QML_FOREIGN(LockDeviceDbusInterface)
+ };
+ 
++class RemoteAuthDbusInterfaceForeign
++{
++    Q_GADGET
++    QML_NAMED_ELEMENT(RemoteAuthDbusInterface)
++    QML_UNCREATABLE("")
++    QML_FOREIGN(RemoteAuthDbusInterface)
++};
++
+ class FindMyPhoneDeviceDbusInterfaceForeign
+ {
+     Q_GADGET
+@@ -385,6 +393,18 @@ public:
+     }
+ };
+ 
++class RemoteAuthDbusInterfaceFactory : public QObject
++{
++    Q_OBJECT
++    QML_ELEMENT
++    QML_SINGLETON
++public:
++    Q_INVOKABLE RemoteAuthDbusInterface *create(const QString &deviceId)
++    {
++        return new RemoteAuthDbusInterface(deviceId);
++    }
++};
++
+ class FindMyPhoneDbusInterfaceFactory : public QObject
+ {
+     Q_OBJECT
+diff --git a/plugins/remote_auth/CMakeLists.txt b/plugins/remote_auth/CMakeLists.txt
+index 65b01eba6f59c968dc4c478f76b84d34a4cb7b32..87810bcf4adababc58047eb065d5340ce1ab937b 100644
+--- a/plugins/remote_auth/CMakeLists.txt
++++ b/plugins/remote_auth/CMakeLists.txt
+@@ -1,6 +1,8 @@
+ # SPDX-FileCopyrightText: 2026 Dmitriy Volkov <dennshield@duck.com>
+ # SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
+ 
++find_package(OpenSSL REQUIRED COMPONENTS Crypto)
++
+ add_library(kdeconnectremoteauthcommon STATIC
+     remoteauthmanager.cpp
+ )
+@@ -11,6 +13,7 @@ target_include_directories(kdeconnectremoteauthcommon PUBLIC
+ )
+ target_link_libraries(kdeconnectremoteauthcommon PUBLIC
+     Qt::Core
++    OpenSSL::Crypto
+ )
+ 
+ kdeconnect_add_plugin(kdeconnect_remoteauth SOURCES
+@@ -24,9 +27,11 @@ target_link_libraries(kdeconnect_remoteauth
+     Qt::DBus
+ )
+ 
++install(FILES "kdeconnect_remoteauth_config.qml" DESTINATION ${KDE_INSTALL_DATADIR}/kdeconnect)
++
+ if(BUILD_TESTING)
+     find_package(Qt6 ${QT_MIN_VERSION} REQUIRED COMPONENTS Test)
+     ecm_add_test(remoteauthtest.cpp
+-        LINK_LIBRARIES kdeconnectcore kdeconnectremoteauthcommon Qt::Core Qt::Test)
++        LINK_LIBRARIES kdeconnectcore kdeconnectremoteauthcommon Qt::Core Qt::Test OpenSSL::Crypto)
+     set_tests_properties(remoteauthtest PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+ endif()
+diff --git a/plugins/remote_auth/kdeconnect_remoteauth.json.license b/plugins/remote_auth/kdeconnect_remoteauth.json.license
+new file mode 100644
+index 0000000000000000000000000000000000000000..1c50499b0246e053a76597cf05661d0729bb2faa
+--- /dev/null
++++ b/plugins/remote_auth/kdeconnect_remoteauth.json.license
+@@ -0,0 +1,2 @@
++SPDX-FileCopyrightText: 2026 Dmitriy Volkov <dennshield@duck.com>
++SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
+diff --git a/plugins/remote_auth/kdeconnect_remoteauth_config.qml b/plugins/remote_auth/kdeconnect_remoteauth_config.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b27397ad010b624440a7e53f84eebb55df19ddb
+--- /dev/null
++++ b/plugins/remote_auth/kdeconnect_remoteauth_config.qml
+@@ -0,0 +1,65 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Dmitriy Volkov <dennshield@duck.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++import QtQuick
++import QtQuick.Controls as QQC2
++import QtQuick.Layouts
++import org.kde.kdeconnect 1.0
++import org.kde.kirigami as Kirigami
++
++Kirigami.ScrollablePage {
++    id: root
++
++    property string device
++
++    readonly property var remoteAuthIface: RemoteAuthDbusInterfaceFactory.create(root.device)
++
++    Component.onCompleted: {
++        unlockAllowedCheck.checked = config.getBool("unlockAllowed", false)
++    }
++
++    Kirigami.FormLayout {
++        KdeConnectPluginConfig {
++            id: config
++            deviceId: root.device
++            pluginName: "kdeconnect_remoteauth"
++            onConfigChanged: {
++                unlockAllowedCheck.checked = getBool("unlockAllowed", false)
++            }
++        }
++
++        QQC2.CheckBox {
++            id: unlockAllowedCheck
++            text: i18nd("kdeconnect-plugins", "Allow this Android device to unlock the desktop session")
++            onClicked: config.set("unlockAllowed", checked)
++        }
++
++        QQC2.Label {
++            Layout.fillWidth: true
++            wrapMode: Text.WordWrap
++            font: Kirigami.Theme.smallFont
++            opacity: 0.75
++            text: i18nd("kdeconnect-plugins", "Disabled by default. Approvals require a hardware-backed ECDSA P-256 signature bound to Android BiometricPrompt.")
++        }
++
++        QQC2.Label {
++            Kirigami.FormData.label: i18nd("kdeconnect-plugins", "Pinned device key:")
++            Layout.fillWidth: true
++            wrapMode: Text.WrapAnywhere
++            font.family: "monospace"
++            text: (remoteAuthIface && remoteAuthIface.pinnedKeyFingerprint.length > 0)
++                ? remoteAuthIface.pinnedKeyFingerprint
++                : i18nd("kdeconnect-plugins", "Not enrolled yet (pins on first signed approval)")
++        }
++
++        QQC2.Button {
++            text: i18nd("kdeconnect-plugins", "Reset pinned device key")
++            icon.name: "edit-clear"
++            enabled: remoteAuthIface && remoteAuthIface.pinnedKeyFingerprint.length > 0
++            onClicked: remoteAuthIface.resetPinnedKey()
++        }
++    }
++}
+diff --git a/plugins/remote_auth/remoteauthmanager.cpp b/plugins/remote_auth/remoteauthmanager.cpp
+index bb3c1c019dca0d8814a4167ec48de750fd12c2b1..6b42bab1dab9117e4646429d00f5a456920346d6 100644
+--- a/plugins/remote_auth/remoteauthmanager.cpp
++++ b/plugins/remote_auth/remoteauthmanager.cpp
+@@ -6,9 +6,15 @@
+ 
+ #include "remoteauthmanager.h"
+ 
++#include <QCryptographicHash>
+ #include <QRandomGenerator>
+ 
+ #include <limits>
++#include <memory>
++
++#include <openssl/core_names.h>
++#include <openssl/evp.h>
++#include <openssl/x509.h>
+ 
+ namespace RemoteAuth
+ {
+@@ -19,18 +25,26 @@ bool isValidPurpose(const QString &purpose)
+     return purpose == QLatin1String("confirm") || purpose == QLatin1String("unlock");
+ }
+ 
+-bool constantTimeEqual32(const QByteArray &a, const QByteArray &b)
++bool constantTimeEqual(const QByteArray &a, const QByteArray &b)
+ {
+-    if (a.size() != kNonceBytes || b.size() != kNonceBytes) {
++    if (a.size() != b.size() || a.isEmpty()) {
+         return false;
+     }
+     quint8 diff = 0;
+-    for (int i = 0; i < kNonceBytes; ++i) {
++    for (qsizetype i = 0; i < a.size(); ++i) {
+         diff |= static_cast<quint8>(a.at(i)) ^ static_cast<quint8>(b.at(i));
+     }
+     return diff == 0;
+ }
+ 
++bool constantTimeEqual32(const QByteArray &a, const QByteArray &b)
++{
++    if (a.size() != kNonceBytes || b.size() != kNonceBytes) {
++        return false;
++    }
++    return constantTimeEqual(a, b);
++}
++
+ QByteArray generateRandomBytes(int count)
+ {
+     QByteArray out(count, Qt::Uninitialized);
+@@ -46,6 +60,72 @@ QByteArray generateRandomBytes(int count)
+ }
+ }
+ 
++QByteArray canonicalSignPayload(const QString &challengeId, const QString &nonceBase64, const QString &purpose)
++{
++    return QStringLiteral("kdeconnect.remoteauth.v2|%1|%2|%3").arg(challengeId, nonceBase64, purpose).toUtf8();
++}
++
++bool verifyEcdsaP256Signature(const QByteArray &payload, const QByteArray &spkiDer, const QByteArray &signatureDer)
++{
++    if (payload.isEmpty() || spkiDer.size() < 64 || spkiDer.size() > 512 || signatureDer.size() < 8 || signatureDer.size() > 128) {
++        return false;
++    }
++
++    const unsigned char *ptr = reinterpret_cast<const unsigned char *>(spkiDer.constData());
++    const unsigned char *end = ptr + spkiDer.size();
++    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> pkey(d2i_PUBKEY(nullptr, &ptr, static_cast<long>(spkiDer.size())), &EVP_PKEY_free);
++    if (!pkey || ptr != end) {
++        return false;
++    }
++    if (EVP_PKEY_base_id(pkey.get()) != EVP_PKEY_EC) {
++        return false;
++    }
++
++    char groupName[64] = {};
++    size_t groupLen = 0;
++    if (EVP_PKEY_get_utf8_string_param(pkey.get(), OSSL_PKEY_PARAM_GROUP_NAME, groupName, sizeof(groupName), &groupLen) != 1) {
++        return false;
++    }
++    const QByteArray group(groupName, static_cast<qsizetype>(groupLen));
++    if (group != QByteArrayLiteral("prime256v1") && group != QByteArrayLiteral("P-256") && group != QByteArrayLiteral("secp256r1")) {
++        return false;
++    }
++
++    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> mdCtx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
++    if (!mdCtx) {
++        return false;
++    }
++    if (EVP_DigestVerifyInit(mdCtx.get(), nullptr, EVP_sha256(), nullptr, pkey.get()) != 1) {
++        return false;
++    }
++    if (EVP_DigestVerifyUpdate(mdCtx.get(), payload.constData(), static_cast<size_t>(payload.size())) != 1) {
++        return false;
++    }
++    return EVP_DigestVerifyFinal(mdCtx.get(),
++                                 reinterpret_cast<const unsigned char *>(signatureDer.constData()),
++                                 static_cast<size_t>(signatureDer.size()))
++        == 1;
++}
++
++QString publicKeyFingerprint(const QByteArray &spkiDer)
++{
++    if (spkiDer.isEmpty()) {
++        return {};
++    }
++    const QByteArray digest = QCryptographicHash::hash(spkiDer, QCryptographicHash::Sha256).left(16);
++    const QByteArray hex = digest.toHex().toUpper();
++    QString out;
++    out.reserve(hex.size() + 15);
++    for (int i = 0; i < hex.size(); i += 2) {
++        if (i > 0) {
++            out.append(QLatin1Char(':'));
++        }
++        out.append(QLatin1Char(hex.at(i)));
++        out.append(QLatin1Char(hex.at(i + 1)));
++    }
++    return out;
++}
++
+ QString RemoteAuthManager::sanitizeSummary(const QString &raw, const QString &purpose)
+ {
+     QString cleaned;
+@@ -69,10 +149,25 @@ QString RemoteAuthManager::sanitizeSummary(const QString &raw, const QString &pu
+     return cleaned;
+ }
+ 
++void RemoteAuthManager::setPinnedPublicKey(const QByteArray &spkiDer)
++{
++    m_pinnedPublicKey = spkiDer;
++}
++
++QByteArray RemoteAuthManager::pinnedPublicKey() const
++{
++    return m_pinnedPublicKey;
++}
++
++void RemoteAuthManager::clearPinnedPublicKey()
++{
++    m_pinnedPublicKey.clear();
++}
++
+ CreateResult RemoteAuthManager::createChallenge(const QString &purpose, const QString &summary, qint64 nowMs, int ttlMs)
+ {
+     CreateResult result;
+-    pruneExpired(nowMs);
++    result.expiredIds = pruneExpired(nowMs);
+ 
+     if (isRateLimited(nowMs)) {
+         result.error = QStringLiteral("rate_limited");
+@@ -123,16 +218,18 @@ bool RemoteAuthManager::cancelChallenge(const QString &challengeId)
+     return m_pending.remove(challengeId) > 0;
+ }
+ 
+-EvalResult RemoteAuthManager::evaluateResponse(
+-    const QString &challengeId,
+-    const QString &nonceBase64,
+-    bool approved,
+-    bool unlockAllowed,
+-    qint64 nowMs)
++EvalResult RemoteAuthManager::evaluateResponse(const QString &challengeId,
++                                               const QString &nonceBase64,
++                                               bool approved,
++                                               bool unlockAllowed,
++                                               qint64 nowMs,
++                                               const QString &keyAlgorithm,
++                                               const QString &signatureBase64,
++                                               const QString &publicKeyBase64)
+ {
+     EvalResult res;
+-    if (challengeId.isEmpty() || challengeId.size() > 128) {
+-        pruneExpired(nowMs);
++    if (challengeId.isEmpty() || challengeId.size() > 128 || nonceBase64.size() > kMaxNonceBase64Length) {
++        res.expiredIds = pruneExpired(nowMs);
+         recordFailure(nowMs);
+         res.status = EvalStatus::InvalidInput;
+         res.reason = QStringLiteral("invalid_input");
+@@ -140,7 +237,7 @@ EvalResult RemoteAuthManager::evaluateResponse(
+     }
+ 
+     if (!m_pending.contains(challengeId)) {
+-        pruneExpired(nowMs);
++        res.expiredIds = pruneExpired(nowMs);
+         recordFailure(nowMs);
+         res.status = EvalStatus::UnknownChallenge;
+         res.reason = QStringLiteral("unknown_challenge");
+@@ -148,7 +245,7 @@ EvalResult RemoteAuthManager::evaluateResponse(
+     }
+ 
+     const Challenge ch = m_pending.take(challengeId);
+-    pruneExpired(nowMs);
++    res.expiredIds = pruneExpired(nowMs);
+     res.purpose = ch.purpose;
+ 
+     if (nowMs < ch.createdAtMs || nowMs > ch.expiresAtMs) {
+@@ -158,8 +255,8 @@ EvalResult RemoteAuthManager::evaluateResponse(
+         return res;
+     }
+ 
+-    const auto decoded = QByteArray::fromBase64Encoding(nonceBase64.toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
+-    if (!decoded || !constantTimeEqual32(*decoded, ch.nonce)) {
++    const auto decodedNonce = QByteArray::fromBase64Encoding(nonceBase64.toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
++    if (!decodedNonce || !constantTimeEqual32(*decodedNonce, ch.nonce)) {
+         recordFailure(nowMs);
+         res.status = EvalStatus::InvalidNonce;
+         res.reason = QStringLiteral("invalid_nonce");
+@@ -180,6 +277,49 @@ EvalResult RemoteAuthManager::evaluateResponse(
+         return res;
+     }
+ 
++    if (keyAlgorithm != keyAlgorithmEcdsaP256Sha256() || signatureBase64.isEmpty() || publicKeyBase64.isEmpty()) {
++        recordFailure(nowMs);
++        res.status = EvalStatus::MissingSignature;
++        res.reason = QStringLiteral("missing_signature");
++        return res;
++    }
++
++    if (signatureBase64.size() > kMaxSignatureBase64Length || publicKeyBase64.size() > kMaxPublicKeyBase64Length) {
++        recordFailure(nowMs);
++        res.status = EvalStatus::InvalidSignature;
++        res.reason = QStringLiteral("invalid_signature");
++        return res;
++    }
++
++    const auto decodedSig = QByteArray::fromBase64Encoding(signatureBase64.toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
++    const auto decodedPub = QByteArray::fromBase64Encoding(publicKeyBase64.toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
++    if (!decodedSig || !decodedPub) {
++        recordFailure(nowMs);
++        res.status = EvalStatus::InvalidSignature;
++        res.reason = QStringLiteral("invalid_signature");
++        return res;
++    }
++
++    if (!m_pinnedPublicKey.isEmpty() && !constantTimeEqual(*decodedPub, m_pinnedPublicKey)) {
++        recordFailure(nowMs);
++        res.status = EvalStatus::KeyMismatch;
++        res.reason = QStringLiteral("key_mismatch");
++        return res;
++    }
++
++    const QByteArray payload = canonicalSignPayload(ch.challengeId, ch.nonceBase64, ch.purpose);
++    if (!verifyEcdsaP256Signature(payload, *decodedPub, *decodedSig)) {
++        recordFailure(nowMs);
++        res.status = EvalStatus::InvalidSignature;
++        res.reason = QStringLiteral("invalid_signature");
++        return res;
++    }
++
++    if (m_pinnedPublicKey.isEmpty()) {
++        m_pinnedPublicKey = *decodedPub;
++        res.newlyEnrolledPublicKey = *decodedPub;
++    }
++
+     res.status = EvalStatus::Approved;
+     res.reason = QStringLiteral("approved");
+     return res;
+diff --git a/plugins/remote_auth/remoteauthmanager.h b/plugins/remote_auth/remoteauthmanager.h
+index 82049710e06f1daa6f4688f1486b1b24d3fdae76..930ec1fcbcd7245b689403e7c7a604ed0b3687e1 100644
+--- a/plugins/remote_auth/remoteauthmanager.h
++++ b/plugins/remote_auth/remoteauthmanager.h
+@@ -22,6 +22,18 @@ inline constexpr int kMaxSummaryLength = 240;
+ inline constexpr qint64 kRateLimitWindowMs = 60000;
+ inline constexpr int kRateLimitMaxFailures = 5;
+ inline constexpr int kNonceBytes = 32;
++inline constexpr int kMaxNonceBase64Length = 64;
++inline constexpr int kMaxSignatureBase64Length = 256;
++inline constexpr int kMaxPublicKeyBase64Length = 512;
++
++inline QString keyAlgorithmEcdsaP256Sha256()
++{
++    return QStringLiteral("ECDSA_P256_SHA256");
++}
++
++QByteArray canonicalSignPayload(const QString &challengeId, const QString &nonceBase64, const QString &purpose);
++bool verifyEcdsaP256Signature(const QByteArray &payload, const QByteArray &spkiDer, const QByteArray &signatureDer);
++QString publicKeyFingerprint(const QByteArray &spkiDer);
+ 
+ struct Challenge {
+     QString challengeId;
+@@ -39,6 +51,7 @@ struct CreateResult {
+     Challenge challenge;
+     QString error;
+     QStringList evictedIds;
++    QStringList expiredIds;
+ };
+ 
+ enum class EvalStatus {
+@@ -47,6 +60,9 @@ enum class EvalStatus {
+     Expired,
+     UnknownChallenge,
+     InvalidNonce,
++    MissingSignature,
++    InvalidSignature,
++    KeyMismatch,
+     UnlockDisabled,
+     InvalidInput,
+ };
+@@ -55,6 +71,8 @@ struct EvalResult {
+     EvalStatus status = EvalStatus::InvalidInput;
+     QString purpose;
+     QString reason;
++    QStringList expiredIds;
++    QByteArray newlyEnrolledPublicKey;
+ };
+ 
+ class RemoteAuthManager
+@@ -62,9 +80,20 @@ class RemoteAuthManager
+ public:
+     static QString sanitizeSummary(const QString &raw, const QString &purpose);
+ 
++    void setPinnedPublicKey(const QByteArray &spkiDer);
++    QByteArray pinnedPublicKey() const;
++    void clearPinnedPublicKey();
++
+     CreateResult createChallenge(const QString &purpose, const QString &summary, qint64 nowMs, int ttlMs = kDefaultTtlMs);
+     bool cancelChallenge(const QString &challengeId);
+-    EvalResult evaluateResponse(const QString &challengeId, const QString &nonceBase64, bool approved, bool unlockAllowed, qint64 nowMs);
++    EvalResult evaluateResponse(const QString &challengeId,
++                                const QString &nonceBase64,
++                                bool approved,
++                                bool unlockAllowed,
++                                qint64 nowMs,
++                                const QString &keyAlgorithm = QString(),
++                                const QString &signatureBase64 = QString(),
++                                const QString &publicKeyBase64 = QString());
+     QStringList pruneExpired(qint64 nowMs);
+     bool isRateLimited(qint64 nowMs);
+     int pendingCount() const;
+@@ -75,5 +104,6 @@ private:
+ 
+     QHash<QString, Challenge> m_pending;
+     QList<qint64> m_failureTimestampsMs;
++    QByteArray m_pinnedPublicKey;
+ };
+ }
+diff --git a/plugins/remote_auth/remoteauthplugin.cpp b/plugins/remote_auth/remoteauthplugin.cpp
+index 6679da3dc5d9a9c51b80411851c5160784b02a7c..3fc95f9a610b6e7058458d4d11f5f27e7cd9604c 100644
+--- a/plugins/remote_auth/remoteauthplugin.cpp
++++ b/plugins/remote_auth/remoteauthplugin.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include <KPluginFactory>
+ #include <QDBusPendingCallWatcher>
++#include <QPointer>
+ 
+ K_PLUGIN_CLASS_WITH_JSON(RemoteAuthPlugin, "kdeconnect_remoteauth.json")
+ 
+@@ -20,6 +21,8 @@ RemoteAuthPlugin::RemoteAuthPlugin(QObject *parent, const QVariantList &args)
+     m_clock.start();
+     m_pruneTimer.setInterval(1000);
+     connect(&m_pruneTimer, &QTimer::timeout, this, &RemoteAuthPlugin::onPruneTick);
++    connect(config(), &KdeConnectPluginConfig::configChanged, this, &RemoteAuthPlugin::onConfigChanged);
++    loadPinnedKeyFromConfig();
+ }
+ 
+ QString RemoteAuthPlugin::dbusPath() const
+@@ -27,6 +30,32 @@ QString RemoteAuthPlugin::dbusPath() const
+     return QLatin1String("/modules/kdeconnect/devices/%1/remoteauth").arg(device()->id());
+ }
+ 
++void RemoteAuthPlugin::loadPinnedKeyFromConfig()
++{
++    const QString b64 = config()->getString(QStringLiteral("pinnedPublicKey"), QString()).trimmed();
++    if (b64.isEmpty()) {
++        m_manager.clearPinnedPublicKey();
++        return;
++    }
++    const auto decoded = QByteArray::fromBase64Encoding(b64.toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
++    if (decoded && !decoded->isEmpty()) {
++        m_manager.setPinnedPublicKey(*decoded);
++    } else {
++        m_manager.clearPinnedPublicKey();
++    }
++}
++
++void RemoteAuthPlugin::onConfigChanged()
++{
++    const QString oldFp = pinnedKeyFingerprint();
++    loadPinnedKeyFromConfig();
++    const QString newFp = pinnedKeyFingerprint();
++    if (newFp != oldFp) {
++        Q_EMIT pinnedKeyFingerprintChanged(newFp);
++    }
++    Q_EMIT unlockAllowedChanged(unlockAllowed());
++}
++
+ bool RemoteAuthPlugin::unlockAllowed() const
+ {
+     return config()->getBool(QStringLiteral("unlockAllowed"), false);
+@@ -38,6 +67,18 @@ void RemoteAuthPlugin::setUnlockAllowed(bool allowed)
+     Q_EMIT unlockAllowedChanged(allowed);
+ }
+ 
++QString RemoteAuthPlugin::pinnedKeyFingerprint() const
++{
++    return RemoteAuth::publicKeyFingerprint(m_manager.pinnedPublicKey());
++}
++
++void RemoteAuthPlugin::resetPinnedKey()
++{
++    m_manager.clearPinnedPublicKey();
++    config()->set(QStringLiteral("pinnedPublicKey"), QString());
++    Q_EMIT pinnedKeyFingerprintChanged(QString());
++}
++
+ QString RemoteAuthPlugin::requestApproval(const QString &summary, int ttlMs)
+ {
+     return sendChallenge(QStringLiteral("confirm"), summary, ttlMs);
+@@ -62,6 +103,9 @@ QString RemoteAuthPlugin::sendChallenge(const QString &purpose, const QString &s
+ 
+     const qint64 nowMs = m_clock.elapsed();
+     const RemoteAuth::CreateResult created = m_manager.createChallenge(purpose, summary, nowMs, ttlMs);
++    for (const QString &expiredId : std::as_const(created.expiredIds)) {
++        Q_EMIT challengeResolved(expiredId, false, QStringLiteral("expired"));
++    }
+     for (const QString &evictedId : std::as_const(created.evictedIds)) {
+         Q_EMIT challengeResolved(evictedId, false, QStringLiteral("evicted"));
+     }
+@@ -97,28 +141,57 @@ void RemoteAuthPlugin::receivePacket(const NetworkPacket &np)
+     const QString nonceBase64 = np.get<QString>(QStringLiteral("nonce"));
+     const bool approved = np.get<bool>(QStringLiteral("approved"), false);
+     const QString authType = np.get<QString>(QStringLiteral("authType"));
++    const QString keyAlgorithm = np.get<QString>(QStringLiteral("keyAlgorithm"));
++    const QString signatureBase64 = np.get<QString>(QStringLiteral("signature"));
++    const QString publicKeyBase64 = np.get<QString>(QStringLiteral("publicKey"));
+     const qint64 nowMs = m_clock.elapsed();
+ 
+-    const RemoteAuth::EvalResult res = m_manager.evaluateResponse(challengeId, nonceBase64, approved, unlockAllowed(), nowMs);
++    const RemoteAuth::EvalResult res = m_manager.evaluateResponse(
++        challengeId, nonceBase64, approved, unlockAllowed(), nowMs, keyAlgorithm, signatureBase64, publicKeyBase64);
++    for (const QString &expiredId : std::as_const(res.expiredIds)) {
++        Q_EMIT challengeResolved(expiredId, false, QStringLiteral("expired"));
++    }
+     if (m_manager.pendingCount() == 0 && m_pruneTimer.isActive()) {
+         m_pruneTimer.stop();
+     }
+ 
+     if (res.status == RemoteAuth::EvalStatus::Approved) {
++        if (!res.newlyEnrolledPublicKey.isEmpty()) {
++            config()->set(QStringLiteral("pinnedPublicKey"), QString::fromLatin1(res.newlyEnrolledPublicKey.toBase64()));
++            Q_EMIT pinnedKeyFingerprintChanged(pinnedKeyFingerprint());
++        }
+         qCDebug(KDECONNECT_PLUGIN_REMOTEAUTH) << "Approved remoteauth challenge" << challengeId << "purpose" << res.purpose << "authType" << authType;
+-        if (res.purpose == QLatin1String("unlock") && unlockAllowed()) {
++        if (res.purpose == QLatin1String("unlock")) {
++            if (!unlockAllowed()) {
++                Q_EMIT challengeResolved(challengeId, false, QStringLiteral("unlock_disabled"));
++                return;
++            }
+             if (!m_login1Interface.isValid()) {
+                 qCWarning(KDECONNECT_PLUGIN_REMOTEAUTH) << "Unable to unlock session: login1 D-Bus interface unavailable"
+                                                         << m_login1Interface.lastError().message();
+-            } else {
+-                auto call = m_login1Interface.Unlock();
+-                connect(new QDBusPendingCallWatcher(call, this), &QDBusPendingCallWatcher::finished, this, [challengeId](QDBusPendingCallWatcher *watcher) {
+-                    if (watcher->isError()) {
+-                        qCWarning(KDECONNECT_PLUGIN_REMOTEAUTH) << "login1 Unlock failed for" << challengeId << watcher->error().message();
+-                    }
+-                    watcher->deleteLater();
+-                });
++                Q_EMIT challengeResolved(challengeId, false, QStringLiteral("unlock_failed"));
++                return;
+             }
++            auto call = m_login1Interface.Unlock();
++            auto *watcher = new QDBusPendingCallWatcher(call, this);
++            QPointer<RemoteAuthPlugin> guard(this);
++            const QString approvedReason = res.reason;
++            connect(watcher, &QDBusPendingCallWatcher::finished, this, [guard, challengeId, approvedReason](QDBusPendingCallWatcher *w) {
++                const bool failed = w->isError();
++                if (failed) {
++                    qCWarning(KDECONNECT_PLUGIN_REMOTEAUTH) << "login1 Unlock failed for" << challengeId << w->error().message();
++                }
++                w->deleteLater();
++                if (!guard) {
++                    return;
++                }
++                if (failed) {
++                    Q_EMIT guard->challengeResolved(challengeId, false, QStringLiteral("unlock_failed"));
++                } else {
++                    Q_EMIT guard->challengeResolved(challengeId, true, approvedReason);
++                }
++            });
++            return;
+         }
+         Q_EMIT challengeResolved(challengeId, true, res.reason);
+     } else {
+diff --git a/plugins/remote_auth/remoteauthplugin.h b/plugins/remote_auth/remoteauthplugin.h
+index 15b3a96de0dfe5257b3849463bbf9377cf1c00a9..54b04e7c8a4cde46b60a4299baae37cf6560aa8d 100644
+--- a/plugins/remote_auth/remoteauthplugin.h
++++ b/plugins/remote_auth/remoteauthplugin.h
+@@ -22,6 +22,7 @@ class RemoteAuthPlugin : public KdeConnectPlugin
+     Q_OBJECT
+     Q_CLASSINFO("D-Bus Interface", "org.kde.kdeconnect.device.remoteauth")
+     Q_PROPERTY(bool unlockAllowed READ unlockAllowed WRITE setUnlockAllowed NOTIFY unlockAllowedChanged)
++    Q_PROPERTY(QString pinnedKeyFingerprint READ pinnedKeyFingerprint NOTIFY pinnedKeyFingerprintChanged)
+ 
+ public:
+     explicit RemoteAuthPlugin(QObject *parent, const QVariantList &args);
+@@ -31,18 +32,23 @@ public:
+ 
+     Q_SCRIPTABLE QString requestApproval(const QString &summary, int ttlMs = RemoteAuth::kDefaultTtlMs);
+     Q_SCRIPTABLE QString requestSessionUnlock(const QString &summary);
+-    Q_SCRIPTABLE bool unlockAllowed() const;
+-    Q_SCRIPTABLE void setUnlockAllowed(bool allowed);
++    bool unlockAllowed() const;
++    void setUnlockAllowed(bool allowed);
++    QString pinnedKeyFingerprint() const;
++    Q_SCRIPTABLE void resetPinnedKey();
+ 
+ Q_SIGNALS:
+     Q_SCRIPTABLE void challengeResolved(const QString &challengeId, bool approved, const QString &reason);
+     Q_SCRIPTABLE void unlockAllowedChanged(bool allowed);
++    Q_SCRIPTABLE void pinnedKeyFingerprintChanged(const QString &fingerprint);
+ 
+ private Q_SLOTS:
+     void onPruneTick();
++    void onConfigChanged();
+ 
+ private:
+     QString sendChallenge(const QString &purpose, const QString &summary, int ttlMs);
++    void loadPinnedKeyFromConfig();
+ 
+     RemoteAuth::RemoteAuthManager m_manager;
+     OrgFreedesktopLogin1SessionInterface m_login1Interface;
+diff --git a/plugins/remote_auth/remoteauthtest.cpp b/plugins/remote_auth/remoteauthtest.cpp
+index c48a07a1019cc40a78bab4226a25320b0b71001e..2c06fe4d791e00a4665f4fe0195ce66b79a20196 100644
+--- a/plugins/remote_auth/remoteauthtest.cpp
++++ b/plugins/remote_auth/remoteauthtest.cpp
+@@ -8,36 +8,200 @@
+ 
+ #include <QtTest>
+ 
++#include <memory>
++
++#include <openssl/ec.h>
++#include <openssl/evp.h>
++#include <openssl/x509.h>
++
++namespace
++{
++struct TestEcdsaKey {
++    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> pkey{nullptr, &EVP_PKEY_free};
++    QByteArray spkiDer;
++    QString spkiBase64;
++};
++
++TestEcdsaKey generateTestKey()
++{
++    TestEcdsaKey out;
++    out.pkey.reset(EVP_EC_gen("prime256v1"));
++    if (!out.pkey) {
++        return out;
++    }
++    const int len = i2d_PUBKEY(out.pkey.get(), nullptr);
++    if (len <= 0) {
++        return out;
++    }
++    out.spkiDer.resize(len);
++    unsigned char *ptr = reinterpret_cast<unsigned char *>(out.spkiDer.data());
++    if (i2d_PUBKEY(out.pkey.get(), &ptr) != len) {
++        out.spkiDer.clear();
++        return out;
++    }
++    out.spkiBase64 = QString::fromLatin1(out.spkiDer.toBase64());
++    return out;
++}
++
++QString signChallenge(const TestEcdsaKey &key, const RemoteAuth::Challenge &ch)
++{
++    const QByteArray payload = RemoteAuth::canonicalSignPayload(ch.challengeId, ch.nonceBase64, ch.purpose);
++    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
++    if (!ctx || !key.pkey) {
++        return {};
++    }
++    if (EVP_DigestSignInit(ctx.get(), nullptr, EVP_sha256(), nullptr, key.pkey.get()) != 1) {
++        return {};
++    }
++    if (EVP_DigestSignUpdate(ctx.get(), payload.constData(), static_cast<size_t>(payload.size())) != 1) {
++        return {};
++    }
++    size_t sigLen = 0;
++    if (EVP_DigestSignFinal(ctx.get(), nullptr, &sigLen) != 1 || sigLen == 0) {
++        return {};
++    }
++    QByteArray sig(static_cast<qsizetype>(sigLen), Qt::Uninitialized);
++    if (EVP_DigestSignFinal(ctx.get(), reinterpret_cast<unsigned char *>(sig.data()), &sigLen) != 1) {
++        return {};
++    }
++    sig.resize(static_cast<qsizetype>(sigLen));
++    return QString::fromLatin1(sig.toBase64());
++}
++}
++
+ class RemoteAuthTest : public QObject
+ {
+     Q_OBJECT
+ 
+ private Q_SLOTS:
+-    void testValidApprovalAndReplayRejected()
++    void testValidSignedApprovalPinningAndReplayRejected()
+     {
+         RemoteAuth::RemoteAuthManager mgr;
++        const TestEcdsaKey key = generateTestKey();
++        QVERIFY(!key.spkiDer.isEmpty());
++        QVERIFY(!RemoteAuth::publicKeyFingerprint(key.spkiDer).isEmpty());
++
+         const qint64 t0 = 1000000;
+         const auto created = mgr.createChallenge(QStringLiteral("confirm"), QStringLiteral("Authorize action"), t0, 30000);
+         QVERIFY(created.ok);
+         QCOMPARE(created.challenge.nonce.size(), RemoteAuth::kNonceBytes);
+ 
+-        const auto first = mgr.evaluateResponse(created.challenge.challengeId, created.challenge.nonceBase64, true, false, t0 + 1000);
++        const QString sig = signChallenge(key, created.challenge);
++        QVERIFY(!sig.isEmpty());
++
++        const auto first = mgr.evaluateResponse(created.challenge.challengeId,
++                                                created.challenge.nonceBase64,
++                                                true,
++                                                false,
++                                                t0 + 1000,
++                                                RemoteAuth::keyAlgorithmEcdsaP256Sha256(),
++                                                sig,
++                                                key.spkiBase64);
+         QCOMPARE(first.status, RemoteAuth::EvalStatus::Approved);
+         QCOMPARE(first.purpose, QStringLiteral("confirm"));
++        QCOMPARE(first.newlyEnrolledPublicKey, key.spkiDer);
++        QCOMPARE(mgr.pinnedPublicKey(), key.spkiDer);
+ 
+         // Replay of the same challengeId/nonce must fail.
+-        const auto replay = mgr.evaluateResponse(created.challenge.challengeId, created.challenge.nonceBase64, true, false, t0 + 1100);
++        const auto replay = mgr.evaluateResponse(created.challenge.challengeId,
++                                                 created.challenge.nonceBase64,
++                                                 true,
++                                                 false,
++                                                 t0 + 1100,
++                                                 RemoteAuth::keyAlgorithmEcdsaP256Sha256(),
++                                                 sig,
++                                                 key.spkiBase64);
+         QCOMPARE(replay.status, RemoteAuth::EvalStatus::UnknownChallenge);
+     }
+ 
+-    void testExpiredAndForgedNonceRejected()
++    void testForgedMissingSignatureAndKeyMismatchRejectedUntilReset()
++    {
++        RemoteAuth::RemoteAuthManager mgr;
++        const TestEcdsaKey keyA = generateTestKey();
++        const TestEcdsaKey keyB = generateTestKey();
++        QVERIFY(!keyA.spkiDer.isEmpty());
++        QVERIFY(!keyB.spkiDer.isEmpty());
++
++        const qint64 t0 = 1500000;
++        // Missing signature must be rejected.
++        const auto cMissing = mgr.createChallenge(QStringLiteral("confirm"), QStringLiteral("No sig"), t0, 30000);
++        QVERIFY(cMissing.ok);
++        const auto rMissing = mgr.evaluateResponse(cMissing.challenge.challengeId, cMissing.challenge.nonceBase64, true, false, t0 + 100);
++        QCOMPARE(rMissing.status, RemoteAuth::EvalStatus::MissingSignature);
++
++        // Enroll keyA.
++        const auto cEnroll = mgr.createChallenge(QStringLiteral("confirm"), QStringLiteral("Enroll A"), t0 + 200, 30000);
++        QVERIFY(cEnroll.ok);
++        const auto rEnroll = mgr.evaluateResponse(cEnroll.challenge.challengeId,
++                                                  cEnroll.challenge.nonceBase64,
++                                                  true,
++                                                  false,
++                                                  t0 + 300,
++                                                  RemoteAuth::keyAlgorithmEcdsaP256Sha256(),
++                                                  signChallenge(keyA, cEnroll.challenge),
++                                                  keyA.spkiBase64);
++        QCOMPARE(rEnroll.status, RemoteAuth::EvalStatus::Approved);
++
++        // Tampered signature under pinned keyA must fail.
++        const auto cBadSig = mgr.createChallenge(QStringLiteral("confirm"), QStringLiteral("Tampered"), t0 + 400, 30000);
++        QVERIFY(cBadSig.ok);
++        QByteArray rawSig = QByteArray::fromBase64(signChallenge(keyA, cBadSig.challenge).toLatin1());
++        rawSig[rawSig.size() - 1] = static_cast<char>(rawSig.at(rawSig.size() - 1) ^ 0xFF);
++        const auto rBadSig = mgr.evaluateResponse(cBadSig.challenge.challengeId,
++                                                  cBadSig.challenge.nonceBase64,
++                                                  true,
++                                                  false,
++                                                  t0 + 500,
++                                                  RemoteAuth::keyAlgorithmEcdsaP256Sha256(),
++                                                  QString::fromLatin1(rawSig.toBase64()),
++                                                  keyA.spkiBase64);
++        QCOMPARE(rBadSig.status, RemoteAuth::EvalStatus::InvalidSignature);
++
++        // Different valid keyB must be rejected with KeyMismatch while keyA is pinned.
++        const auto cMismatch = mgr.createChallenge(QStringLiteral("confirm"), QStringLiteral("Key B"), t0 + 600, 30000);
++        QVERIFY(cMismatch.ok);
++        const auto rMismatch = mgr.evaluateResponse(cMismatch.challenge.challengeId,
++                                                    cMismatch.challenge.nonceBase64,
++                                                    true,
++                                                    false,
++                                                    t0 + 700,
++                                                    RemoteAuth::keyAlgorithmEcdsaP256Sha256(),
++                                                    signChallenge(keyB, cMismatch.challenge),
++                                                    keyB.spkiBase64);
++        QCOMPARE(rMismatch.status, RemoteAuth::EvalStatus::KeyMismatch);
++
++        // After explicit reset, keyB can enroll cleanly.
++        mgr.clearPinnedPublicKey();
++        const auto cReset = mgr.createChallenge(QStringLiteral("confirm"), QStringLiteral("Re-enroll B"), t0 + 800, 30000);
++        QVERIFY(cReset.ok);
++        const auto rReset = mgr.evaluateResponse(cReset.challenge.challengeId,
++                                                 cReset.challenge.nonceBase64,
++                                                 true,
++                                                 false,
++                                                 t0 + 900,
++                                                 RemoteAuth::keyAlgorithmEcdsaP256Sha256(),
++                                                 signChallenge(keyB, cReset.challenge),
++                                                 keyB.spkiBase64);
++        QCOMPARE(rReset.status, RemoteAuth::EvalStatus::Approved);
++        QCOMPARE(mgr.pinnedPublicKey(), keyB.spkiDer);
++    }
++
++    void testExpiredAndForgedNonceRejectedAndExpiredIdsReported()
+     {
+         RemoteAuth::RemoteAuthManager mgr;
++        const TestEcdsaKey key = generateTestKey();
+         const qint64 t0 = 2000000;
+         const auto c1 = mgr.createChallenge(QStringLiteral("confirm"), QStringLiteral("Test expiry"), t0, 30000);
+         QVERIFY(c1.ok);
+ 
+-        const auto expired = mgr.evaluateResponse(c1.challenge.challengeId, c1.challenge.nonceBase64, true, false, t0 + 30001);
++        const auto expired = mgr.evaluateResponse(c1.challenge.challengeId,
++                                                  c1.challenge.nonceBase64,
++                                                  true,
++                                                  false,
++                                                  t0 + 30001,
++                                                  RemoteAuth::keyAlgorithmEcdsaP256Sha256(),
++                                                  signChallenge(key, c1.challenge),
++                                                  key.spkiBase64);
+         QCOMPARE(expired.status, RemoteAuth::EvalStatus::Expired);
+ 
+         const auto c2 = mgr.createChallenge(QStringLiteral("confirm"), QStringLiteral("Test forged"), t0, 30000);
+@@ -45,11 +209,19 @@ private Q_SLOTS:
+         QByteArray badNonce(RemoteAuth::kNonceBytes, 'A');
+         const auto forged = mgr.evaluateResponse(c2.challenge.challengeId, QString::fromLatin1(badNonce.toBase64()), true, false, t0 + 500);
+         QCOMPARE(forged.status, RemoteAuth::EvalStatus::InvalidNonce);
++
++        // Pending challenge pruned during next createChallenge must be reported in expiredIds.
++        const auto cStale = mgr.createChallenge(QStringLiteral("confirm"), QStringLiteral("Stale"), t0 + 1000, 5000);
++        QVERIFY(cStale.ok);
++        const auto cFresh = mgr.createChallenge(QStringLiteral("confirm"), QStringLiteral("Fresh"), t0 + 7000, 30000);
++        QVERIFY(cFresh.ok);
++        QCOMPARE(cFresh.expiredIds, QStringList({cStale.challenge.challengeId}));
+     }
+ 
+     void testDeniedAndUnlockOptInGate()
+     {
+         RemoteAuth::RemoteAuthManager mgr;
++        const TestEcdsaKey key = generateTestKey();
+         const qint64 t0 = 3000000;
+         const auto c1 = mgr.createChallenge(QStringLiteral("confirm"), QStringLiteral("Deny test"), t0);
+         QVERIFY(c1.ok);
+@@ -58,12 +230,26 @@ private Q_SLOTS:
+ 
+         const auto c2 = mgr.createChallenge(QStringLiteral("unlock"), QStringLiteral("Unlock PC"), t0);
+         QVERIFY(c2.ok);
+-        const auto blocked = mgr.evaluateResponse(c2.challenge.challengeId, c2.challenge.nonceBase64, true, false, t0 + 300);
++        const auto blocked = mgr.evaluateResponse(c2.challenge.challengeId,
++                                                  c2.challenge.nonceBase64,
++                                                  true,
++                                                  false,
++                                                  t0 + 300,
++                                                  RemoteAuth::keyAlgorithmEcdsaP256Sha256(),
++                                                  signChallenge(key, c2.challenge),
++                                                  key.spkiBase64);
+         QCOMPARE(blocked.status, RemoteAuth::EvalStatus::UnlockDisabled);
+ 
+         const auto c3 = mgr.createChallenge(QStringLiteral("unlock"), QStringLiteral("Unlock PC"), t0);
+         QVERIFY(c3.ok);
+-        const auto allowed = mgr.evaluateResponse(c3.challenge.challengeId, c3.challenge.nonceBase64, true, true, t0 + 400);
++        const auto allowed = mgr.evaluateResponse(c3.challenge.challengeId,
++                                                  c3.challenge.nonceBase64,
++                                                  true,
++                                                  true,
++                                                  t0 + 400,
++                                                  RemoteAuth::keyAlgorithmEcdsaP256Sha256(),
++                                                  signChallenge(key, c3.challenge),
++                                                  key.spkiBase64);
+         QCOMPARE(allowed.status, RemoteAuth::EvalStatus::Approved);
+         QCOMPARE(allowed.purpose, QStringLiteral("unlock"));
+     }
+@@ -113,13 +299,11 @@ private Q_SLOTS:
+         }
+         QCOMPARE(mgr.pendingCount(), RemoteAuth::kMaxPendingChallenges);
+ 
+-        // Defensively reject evaluation if monotonic nowMs appears before createdAtMs.
+         const auto cTime = mgr.createChallenge(QStringLiteral("confirm"), QStringLiteral("Time check"), t0 + 500, 30000);
+         QVERIFY(cTime.ok);
+         const auto backStep = mgr.evaluateResponse(cTime.challenge.challengeId, cTime.challenge.nonceBase64, true, false, t0 + 100);
+         QCOMPARE(backStep.status, RemoteAuth::EvalStatus::Expired);
+ 
+-        // Flood invalid failures beyond kRateLimitMaxFailures * 2 and verify recovery after window still works cleanly.
+         for (int i = 0; i < RemoteAuth::kRateLimitMaxFailures * 4; ++i) {
+             mgr.evaluateResponse(QStringLiteral("bad"), QString(), false, false, t0 + 1000 + i);
+         }

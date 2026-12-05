@@ -159,6 +159,7 @@ def find_java_home(
         [
             Path("/opt/android-studio/jbr"),
             home / ".local" / "share" / "JetBrains" / "Toolbox" / "apps" / "android-studio" / "jbr",
+            Path("/etc/java-config-2/current-system-vm"),
             Path("/usr/lib/jvm/default-java"),
         ]
     )
@@ -205,7 +206,13 @@ def resolve_workstation_config(
     if sdk_override is not None:
         sdk_root: Path | None = sdk_override.expanduser().resolve()
     else:
-        raw_sdk = _pick("ANDROID_SDK_ROOT") or _pick("ANDROID_HOME")
+        raw_sdk = (
+            env_map.get("ANDROID_SDK_ROOT")
+            or env_map.get("ANDROID_HOME")
+            or local_env.get("ANDROID_SDK_ROOT")
+            or local_env.get("ANDROID_HOME")
+            or ""
+        ).strip()
         sdk_root = _expand_path(raw_sdk, resolved_root) if raw_sdk else None
 
     if tmpdir_override is not None:

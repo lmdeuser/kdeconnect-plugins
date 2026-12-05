@@ -25,7 +25,7 @@ Use this skill only after Gate 2 and Gate 3 verify the exact installable artifac
 
 1. Create a pre-test libvirt snapshot of the Ubuntu 26.04 LTS Wayland VM bridged on the LAN, then install the exact released OBS `.deb` packages inside the VM.
 2. Boot the local Android Virtual Device (`API 35+`), install the synthesized `work/continuity-stack` `.apk` onto the AVD, and pair the VM and AVD over LAN/IP.
-3. Execute every virtual-capable row of the Verification Matrix below (`screenstream`, `clipboard_images`, `otp_autofill`, `continuity_camera` using the emulated camera and VM PipeWire nodes, `remote_auth` via emulated fingerprint/PIN, plus standalone plugin non-regression).
+3. Execute every virtual-capable row of the Verification Matrix below across **Ubuntu 26.04 Tier 1 (Plasma 6 Wayland)**, **Ubuntu 26.04 Tier 2 (GNOME Wayland via `kdeconnect-indicator`)**, and **Gentoo Systemd Tier 1 (Plasma 6 Wayland + `gentoo-checks` + `journalctl --user`/`systemd-cgls`)** (`screenstream`, `clipboard_images`, `otp_autofill`, `continuity_camera` with interactive Allow/Deny consent and emulated camera/PipeWire nodes, `remote_auth` with ECDSA P-256 Keystore signing and KCM key reset, `bt_audio_switch` KCM/auto-claim logic, plus standalone plugin non-regression).
 
 ## Mandatory Post-Release Bug-Hunt Checklist (Before Real Hardware)
 
@@ -54,7 +54,7 @@ Use this skill only after Gate 2 and Gate 3 verify the exact installable artifac
    - **Drag & Drop & Notification-to-Stream**: Drop local files onto `ViewerWindow` (`SharePlugin`) and trigger notification "Open on Phone Screen" action cleanly.
    - **Image Clipboard**: Send/receive images via `kdeconnect.clipboard.file` without exceeding `20 MiB` or leaking cache entries.
    - **OTP Autofill**: Verify non-silent 2FA code auto-copy marks clipboard secret, excludes phone/year/currency numbers, and clears after timeout if unchanged.
-   - **Wave 2 (`continuity_camera`, `remote_auth`, `bt_audio_switch`) when active**: Verify PipeWire virtual camera/mic & scan import, `BiometricPrompt` challenge/replay/TTL checks, and Bluetooth audio handoff hysteresis.
+   - **Wave 2 (`continuity_camera`, `remote_auth`, `bt_audio_switch`) when active**: Verify interactive Allow/Deny camera consent (no lockscreen bypass), per-device PipeWire virtual camera/mic nodes, opt-in isolated `v4l2loopback` mirroring, scan page persistence across rotation, `BiometricPrompt.CryptoObject` ECDSA P-256 signature verification & key pin reset in KCM, async `login1.Unlock()` outcome propagation, and bidirectional `bt_audio_switch` headset handoff (including desktop active-playback auto-claim and `kdeconnect-indicator` actions).
 7. **Existing Feature Non-Regression**: Verify standalone `clipboard`, `share`, `mousereceiver`, `notifications`, and `remotekeyboard` continue functioning independently after streaming teardown.
 
 ## Reporting

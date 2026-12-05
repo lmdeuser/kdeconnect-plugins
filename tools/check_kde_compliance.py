@@ -21,6 +21,7 @@ LICENSE_OP_RE = re.compile(r"\b(?:OR|AND|WITH)\b")
 FORBIDDEN_UPSTREAM_PREFIXES = (
     "debian/",
     "obs/",
+    "gentoo/",
     ".agents/",
     ".agent/",
     "prototype/",
@@ -128,15 +129,12 @@ def _match_reuse_pattern(rel: str, pattern: str) -> bool:
     return fnmatch.fnmatchcase(rel, pattern)
 
 
-def _load_reuse_annotations(root: Path, known: set[str]) -> tuple[list[list[str]], list[str]]:
-    reuse_path = root / "REUSE.toml"
-    if not reuse_path.is_file():
-        return [], []
+def _load_reuse_annotations_from_text(reuse_text: str, known: set[str]) -> tuple[list[list[str]], list[str]]:
     issues: list[str] = []
     patterns_list: list[list[str]] = []
     try:
-        data = tomllib.loads(reuse_path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+        data = tomllib.loads(reuse_text)
+    except tomllib.TOMLDecodeError as exc:
         return [], [f"REUSE.toml: invalid TOML: {exc}"]
 
     raw_annotations = data.get("annotations", [])
@@ -167,12 +165,24 @@ def _load_reuse_annotations(root: Path, known: set[str]) -> tuple[list[list[str]
         if not tokens:
             issues.append(f"REUSE.toml: annotations[{idx}] empty SPDX-License-Identifier")
             continue
-        bad_tokens = [tok for tok in tokens if tok not in known]
-        if bad_tokens:
-            issues.append(f"REUSE.toml: annotations[{idx}] unknown license(s) {bad_tokens} missing from LICENSES/")
-            continue
+        if known:
+            bad_tokens = [tok for tok in tokens if tok not in known]
+            if bad_tokens:
+                issues.append(f"REUSE.toml: annotations[{idx}] unknown license(s) {bad_tokens} missing from LICENSES/")
+                continue
         patterns_list.append(paths)
     return patterns_list, issues
+
+
+def _load_reuse_annotations(root: Path, known: set[str]) -> tuple[list[list[str]], list[str]]:
+    reuse_path = root / "REUSE.toml"
+    if not reuse_path.is_file():
+        return [], []
+    try:
+        reuse_text = reuse_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return [], [f"REUSE.toml: invalid TOML: {exc}"]
+    return _load_reuse_annotations_from_text(reuse_text, known)
 
 
 def check_repo_reuse(root: Path) -> list[str]:
@@ -235,6 +245,19 @@ def check_upstream_branch(repo_path: Path, base_ref: str, head_ref: str = "HEAD"
     issues: list[str] = []
     known = _known_licenses(repo_path)
 
+    ann_patterns: list[list[str]] = []
+    try:
+        reuse_text = subprocess.check_output(
+            ["git", "-C", str(repo_path), "show", f"{head_ref}:REUSE.toml"],
+            text=True,
+            encoding="utf-8",
+            stderr=subprocess.DEVNULL,
+        )
+        ann_patterns, reuse_issues = _load_reuse_annotations_from_text(reuse_text, known)
+        issues.extend(reuse_issues)
+    except (subprocess.CalledProcessError, UnicodeDecodeError):
+        pass
+
     diff_raw = subprocess.check_output(
         ["git", "-C", str(repo_path), "diff", "--name-status", f"{base_ref}..{head_ref}"],
         text=True,
@@ -279,6 +302,26 @@ def check_upstream_branch(repo_path: Path, base_ref: str, head_ref: str = "HEAD"
                 head = "\n".join(content.splitlines()[:25])
                 if not COPYRIGHT_RE.search(head) or not LICENSE_RE.search(head):
                     issues.append(f"{rel}: missing SPDX header")
+        elif status.startswith("A") and rel.endswith(".json"):
+            covered_by_reuse = any(_match_reuse_pattern(rel, pat) for pats in ann_patterns for pat in pats)
+            if not covered_by_reuse:
+                sidecar_rel = f"{rel}.license"
+                try:
+                    sidecar_text = subprocess.check_output(
+                        ["git", "-C", str(repo_path), "show", f"{head_ref}:{sidecar_rel}"],
+                        text=True,
+                        encoding="utf-8",
+                        stderr=subprocess.DEVNULL,
+                    )
+                except (subprocess.CalledProcessError, UnicodeDecodeError):
+                    issues.append(f"{rel}: missing REUSE coverage (add {sidecar_rel} or REUSE.toml annotation)")
+                else:
+                    if known:
+                        issues.extend(_check_header_lines(sidecar_rel, sidecar_text, known))
+                    else:
+                        head = "\n".join(sidecar_text.splitlines()[:25])
+                        if not COPYRIGHT_RE.search(head) or not LICENSE_RE.search(head):
+                            issues.append(f"{sidecar_rel}: missing SPDX header")
 
     commit_log = subprocess.check_output(
         ["git", "-C", str(repo_path), "log", "--format=%H%n%B%n---END---", f"{base_ref}..{head_ref}"],

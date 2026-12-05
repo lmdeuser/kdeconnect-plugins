@@ -385,7 +385,7 @@ def apply_locked_target(
     emit_deb_source: Path | None = None,
     obs_rev: int = 1,
     emit_gentoo_overlay: Path | None = None,
-    gentoo_ebuild_version: str = "27.03.70_p1",
+    gentoo_ebuild_version: str = "27.03.70_p2",
     check_compliance: bool = True,
 ) -> dict:
     """Reproduce a verified locked target checkout (and optional Debian/Gentoo packaging)."""
@@ -534,8 +534,8 @@ def main() -> int:
     )
     out_p.add_argument(
         "--gentoo-ebuild-version",
-        default="27.03.70_p1",
-        help="Ebuild version for --emit-gentoo-overlay (default: 27.03.70_p1)",
+        default="27.03.70_p2",
+        help="Ebuild version for --emit-gentoo-overlay (default: 27.03.70_p2)",
     )
 
     args = parser.parse_args()

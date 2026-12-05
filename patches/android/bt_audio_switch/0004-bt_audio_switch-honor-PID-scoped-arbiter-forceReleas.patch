@@ -1,0 +1,215 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dmitriy Volkov <dennshield@duck.com>
+Date: Sat, 5 Dec 2026 13:50:23 +0500
+Subject: [PATCH 4/4] bt_audio_switch: honor PID-scoped arbiter, forceRelease,
+ AUDIOFOCUS_GAIN, and atomic yield focus
+
+
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/btaudioswitch/BtAudioSwitchPlugin.kt b/src/main/java/org/kde/kdeconnect/plugins/btaudioswitch/BtAudioSwitchPlugin.kt
+index 494beb20ccd7e1a42e4da8f67e8fd1d06b95fff0..3d2073255f67d67b973080021c7e8baaccd2869c 100644
+--- a/src/main/java/org/kde/kdeconnect/plugins/btaudioswitch/BtAudioSwitchPlugin.kt
++++ b/src/main/java/org/kde/kdeconnect/plugins/btaudioswitch/BtAudioSwitchPlugin.kt
+@@ -24,6 +24,8 @@ import android.media.AudioPlaybackConfiguration
+ import android.os.Build
+ import android.os.Handler
+ import android.os.Looper
++import android.os.Process
++import android.os.SystemClock
+ import android.widget.Toast
+ import androidx.core.content.ContextCompat
+ import androidx.core.content.getSystemService
+@@ -32,6 +34,7 @@ import org.kde.kdeconnect.plugins.PluginFactory.LoadablePlugin
+ import org.kde.kdeconnect.NetworkPacket
+ import org.kde.kdeconnect.ui.PluginSettingsFragment
+ import org.kde.kdeconnect_tp.R
++import java.util.concurrent.atomic.AtomicReference
+ 
+ @LoadablePlugin
+ class BtAudioSwitchPlugin : Plugin() {
+@@ -41,8 +44,7 @@ class BtAudioSwitchPlugin : Plugin() {
+     private var btReceiver: BroadcastReceiver? = null
+     private var playbackCallback: AudioManager.AudioPlaybackCallback? = null
+ 
+-    @Volatile
+-    private var pendingYieldFocusRequest: Any? = null
++    private val pendingYieldFocusRequest = AtomicReference<Any?>(null)
+     private val abandonYieldFocusRunnable = Runnable { abandonPendingYieldFocus() }
+ 
+     override val displayName: String
+@@ -118,13 +120,14 @@ class BtAudioSwitchPlugin : Plugin() {
+         if (msg.action == "status") {
+             return true
+         }
+-        val nowMs = System.currentTimeMillis()
++        val monoMs = SystemClock.elapsedRealtime()
++        val wallMs = System.currentTimeMillis()
+         if (msg.action == "claim") {
+             val decision = coordinator.evaluateTransition(
+                 rawMac = msg.mac,
+                 targetOwner = BtAudioSwitchProtocol.Owner.REMOTE,
+                 reason = msg.reason,
+-                nowMs = nowMs,
++                nowMs = monoMs,
+             )
+             if (!decision.accepted) {
+                 return false
+@@ -135,17 +138,17 @@ class BtAudioSwitchPlugin : Plugin() {
+                     action = "status",
+                     canonicalMac = msg.mac,
+                     reason = msg.reason,
+-                    timestampMs = nowMs,
++                    timestampMs = wallMs,
+                 ),
+             )
+             return true
+         }
+         if (msg.action == "release") {
+-            coordinator.evaluateTransition(
++            coordinator.forceRelease(
+                 rawMac = msg.mac,
+                 targetOwner = BtAudioSwitchProtocol.Owner.LOCAL,
+                 reason = msg.reason,
+-                nowMs = nowMs,
++                nowMs = monoMs,
+             )
+             mainHandler.removeCallbacks(abandonYieldFocusRunnable)
+             abandonPendingYieldFocus()
+@@ -155,8 +158,9 @@ class BtAudioSwitchPlugin : Plugin() {
+     }
+ 
+     private fun isScreencastAudioActiveOnPc(): Boolean {
+-        return context.getSharedPreferences("${context.packageName}_audio_arbiter", Context.MODE_PRIVATE)
+-            .getBoolean("screenstream_audio_active", false)
++        val prefs = context.getSharedPreferences("${context.packageName}_audio_arbiter", Context.MODE_PRIVATE)
++        return prefs.getBoolean("screenstream_audio_active", false) &&
++            prefs.getInt("screenstream_audio_pid", -1) == Process.myPid()
+     }
+ 
+     private fun refreshAllowlist() {
+@@ -188,6 +192,9 @@ class BtAudioSwitchPlugin : Plugin() {
+                     val inCall = audioMgr != null &&
+                         (audioMgr.mode == AudioManager.MODE_IN_CALL || audioMgr.mode == AudioManager.MODE_IN_COMMUNICATION)
+                     val reason = if (inCall) BtAudioSwitchProtocol.SwitchReason.CALL else BtAudioSwitchProtocol.SwitchReason.MEDIA
++                    if (reason == BtAudioSwitchProtocol.SwitchReason.MEDIA && isScreencastAudioActiveOnPc()) {
++                        return
++                    }
+                     tryClaimMac(mac, reason)
+                 }
+             }
+@@ -264,12 +271,13 @@ class BtAudioSwitchPlugin : Plugin() {
+     }
+ 
+     private fun tryClaimMac(canonicalMac: String, reason: BtAudioSwitchProtocol.SwitchReason): Boolean {
+-        val nowMs = System.currentTimeMillis()
++        val monoMs = SystemClock.elapsedRealtime()
++        val wallMs = System.currentTimeMillis()
+         val decision = coordinator.evaluateTransition(
+             rawMac = canonicalMac,
+             targetOwner = BtAudioSwitchProtocol.Owner.LOCAL,
+             reason = reason,
+-            nowMs = nowMs,
++            nowMs = monoMs,
+         )
+         if (!decision.accepted) {
+             return false
+@@ -279,7 +287,7 @@ class BtAudioSwitchPlugin : Plugin() {
+                 action = "claim",
+                 canonicalMac = canonicalMac,
+                 reason = reason,
+-                timestampMs = nowMs,
++                timestampMs = wallMs,
+             ),
+         )
+         return true
+@@ -300,19 +308,18 @@ class BtAudioSwitchPlugin : Plugin() {
+                 .setUsage(AudioAttributes.USAGE_MEDIA)
+                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                 .build()
+-            val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
++            val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                 .setAudioAttributes(attrs)
+                 .build()
+             if (audioMgr.requestAudioFocus(focusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+-                pendingYieldFocusRequest = focusRequest
++                pendingYieldFocusRequest.set(focusRequest)
+                 mainHandler.postDelayed(abandonYieldFocusRunnable, BtAudioSwitchProtocol.YIELD_DELAY_MS)
+             }
+         }
+     }
+ 
+     private fun abandonPendingYieldFocus() {
+-        val req = pendingYieldFocusRequest ?: return
+-        pendingYieldFocusRequest = null
++        val req = pendingYieldFocusRequest.getAndSet(null) ?: return
+         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+             (req as? AudioFocusRequest)?.let { focusReq ->
+                 context.getSystemService<AudioManager>()?.abandonAudioFocusRequest(focusReq)
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/btaudioswitch/BtAudioSwitchProtocol.kt b/src/main/java/org/kde/kdeconnect/plugins/btaudioswitch/BtAudioSwitchProtocol.kt
+index e50bee7c1390cf397d6112c7fa30459c362c1ae0..d5386dc4301f07fd249f27fbbaa9ec174e76f016 100644
+--- a/src/main/java/org/kde/kdeconnect/plugins/btaudioswitch/BtAudioSwitchProtocol.kt
++++ b/src/main/java/org/kde/kdeconnect/plugins/btaudioswitch/BtAudioSwitchProtocol.kt
+@@ -162,6 +162,22 @@ object BtAudioSwitchProtocol {
+             }
+         }
+ 
++        fun forceRelease(
++            rawMac: String?,
++            targetOwner: Owner,
++            reason: SwitchReason,
++            nowMs: Long,
++        ): TransitionDecision {
++            val canonical = normalizeMac(rawMac) ?: return TransitionDecision(false, null, "invalid_mac")
++            synchronized(lock) {
++                if (canonical !in allowlist) {
++                    return TransitionDecision(false, canonical, "not_allowlisted")
++                }
++                states[canonical] = EntryState(owner = targetOwner, lastReason = reason, lastTransitionMs = nowMs)
++                return TransitionDecision(true, canonical, "")
++            }
++        }
++
+         fun ownerFor(rawMac: String?): Owner {
+             val canonical = normalizeMac(rawMac) ?: return Owner.NONE
+             return synchronized(lock) { states[canonical]?.owner ?: Owner.NONE }
+diff --git a/src/test/java/org/kde/kdeconnect/plugins/btaudioswitch/BtAudioSwitchProtocolTest.kt b/src/test/java/org/kde/kdeconnect/plugins/btaudioswitch/BtAudioSwitchProtocolTest.kt
+index a6398ed0fdedf5d72e65a2907db19ffd37f7f4c7..96afb476ec30d68788b0257bd1fecf3322fa6c8a 100644
+--- a/src/test/java/org/kde/kdeconnect/plugins/btaudioswitch/BtAudioSwitchProtocolTest.kt
++++ b/src/test/java/org/kde/kdeconnect/plugins/btaudioswitch/BtAudioSwitchProtocolTest.kt
+@@ -168,4 +168,37 @@ class BtAudioSwitchProtocolTest {
+             ),
+         )
+     }
++
++    @Test
++    fun forceReleaseBypassesCooldownAndEnforcesAllowlist() {
++        val coord = BtAudioSwitchProtocol.Coordinator()
++        coord.setAllowlist(listOf("AA:BB:CC:DD:EE:FF"))
++
++        assertTrue(
++            coord.evaluateTransition(
++                rawMac = "AA:BB:CC:DD:EE:FF",
++                targetOwner = BtAudioSwitchProtocol.Owner.REMOTE,
++                reason = BtAudioSwitchProtocol.SwitchReason.CALL,
++                nowMs = 10_000L,
++            ).accepted
++        )
++
++        val denied = coord.forceRelease(
++            rawMac = "11:22:33:44:55:66",
++            targetOwner = BtAudioSwitchProtocol.Owner.LOCAL,
++            reason = BtAudioSwitchProtocol.SwitchReason.MANUAL,
++            nowMs = 10_200L,
++        )
++        assertFalse(denied.accepted)
++        assertEquals("not_allowlisted", denied.rejectReason)
++
++        val released = coord.forceRelease(
++            rawMac = "aa:bb:cc:dd:ee:ff",
++            targetOwner = BtAudioSwitchProtocol.Owner.LOCAL,
++            reason = BtAudioSwitchProtocol.SwitchReason.MANUAL,
++            nowMs = 10_200L,
++        )
++        assertTrue(released.accepted)
++        assertEquals(BtAudioSwitchProtocol.Owner.LOCAL, coord.ownerFor("AA:BB:CC:DD:EE:FF"))
++    }
+ }

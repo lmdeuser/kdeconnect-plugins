@@ -1,0 +1,256 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dmitriy Volkov <dennshield@duck.com>
+Date: Sat, 5 Dec 2026 13:55:02 +0500
+Subject: [PATCH 9/9] continuity_camera: add KCM QML config, indicator actions,
+ and reactive error dialogs
+
+
+diff --git a/app/qml/DevicePage.qml b/app/qml/DevicePage.qml
+index 889fb0c1330e109cb0ebb9d278669ee247c8f8d9..b4c02f7ee12c5c63b5ab29123ede8200af7adfdc 100644
+--- a/app/qml/DevicePage.qml
++++ b/app/qml/DevicePage.qml
+@@ -285,6 +285,14 @@ Kirigami.ScrollablePage {
+                         }
+                     }
+                 }
++                readonly property Connections errorWatcher: Connections {
++                    target: continuityCameraPlugin.continuityCamera
++                    function onLastErrorChanged() {
++                        if (continuityCameraPlugin.continuityCamera.lastError.length > 0) {
++                            showPassiveNotification(continuityCameraPlugin.continuityCamera.lastError)
++                        }
++                    }
++                }
+                 section: "action"
+                 device: root.currentDevice
+             },
+diff --git a/indicator/deviceindicator.cpp b/indicator/deviceindicator.cpp
+index 7f94783a67e8a375f09bca3428714eb631ae4ff4..d7b944253c73c6ec3528ef89483dbed3a0681c45 100644
+--- a/indicator/deviceindicator.cpp
++++ b/indicator/deviceindicator.cpp
+@@ -118,6 +118,55 @@ DeviceIndicator::DeviceIndicator(DeviceDbusInterface *device)
+         },
+         this);
+ 
++    // Continuity Camera
++    auto *camIface = new ContinuityCameraDbusInterface(device->id(), this);
++    auto camToggle = addAction(QIcon::fromTheme(QStringLiteral("camera-video")), i18n("Use phone as webcam"));
++    auto camLens = addAction(QIcon::fromTheme(QStringLiteral("view-refresh")), i18n("Switch camera lens"));
++    auto camPhoto = addAction(QIcon::fromTheme(QStringLiteral("camera-photo")), i18n("Take photo with phone"));
++    auto camScan = addAction(QIcon::fromTheme(QStringLiteral("scanner")), i18n("Scan document with phone"));
++    camLens->setVisible(false);
++    auto updateCamActions = [camIface, camToggle, camLens]() {
++        const bool isActive = camIface->active();
++        camToggle->setIcon(QIcon::fromTheme(isActive ? QStringLiteral("media-playback-stop") : QStringLiteral("camera-video")));
++        camToggle->setText(isActive ? i18n("Stop phone webcam") : i18n("Use phone as webcam"));
++        camLens->setVisible(camToggle->isVisible() && isActive);
++        camLens->setText(camIface->currentLens() == QLatin1String("front")
++                             ? i18n("Switch webcam to rear camera")
++                             : i18n("Switch webcam to front camera"));
++    };
++    connect(camIface, &ContinuityCameraDbusInterface::activeChanged, this, updateCamActions);
++    connect(camIface, &ContinuityCameraDbusInterface::lensChanged, this, updateCamActions);
++    connect(camToggle, &QAction::triggered, this, [camIface]() {
++        if (camIface->active()) {
++            camIface->stopCamera();
++        } else {
++            camIface->startDefaultCamera();
++        }
++    });
++    connect(camLens, &QAction::triggered, this, [camIface]() {
++        camIface->toggleLens();
++    });
++    connect(camPhoto, &QAction::triggered, this, [camIface]() {
++        camIface->requestPhotoCapture();
++    });
++    connect(camScan, &QAction::triggered, this, [camIface]() {
++        camIface->requestDocumentScan();
++    });
++    setWhenAvailable(
++        device->hasPlugin(QStringLiteral("kdeconnect_continuitycamera")),
++        [camToggle, camLens, camPhoto, camScan, updateCamActions](bool error, bool available) {
++            const bool visible = available && !error;
++            camToggle->setVisible(visible);
++            camPhoto->setVisible(visible);
++            camScan->setVisible(visible);
++            if (visible) {
++                updateCamActions();
++            } else {
++                camLens->setVisible(false);
++            }
++        },
++        this);
++
+     // SMS Messages
+     const QString kdeconnectsmsExecutable = QStandardPaths::findExecutable(QStringLiteral("kdeconnect-sms"), {QCoreApplication::applicationDirPath()});
+     if (!kdeconnectsmsExecutable.isEmpty()) {
+diff --git a/plasmoid/package/contents/ui/DeviceDelegate.qml b/plasmoid/package/contents/ui/DeviceDelegate.qml
+index 74f75c7da565322e725789e0c3da7851e968df31..37fb0a2e25b054a8f2d77542ec3f1bef64be4963 100644
+--- a/plasmoid/package/contents/ui/DeviceDelegate.qml
++++ b/plasmoid/package/contents/ui/DeviceDelegate.qml
+@@ -236,6 +236,16 @@ PlasmaComponents.ItemDelegate {
+         title: i18n("Continuity Camera is not available")
+     }
+ 
++    Connections {
++        target: continuitycamera.plugin
++        function onLastErrorChanged(): void {
++            if (continuitycamera.plugin && continuitycamera.plugin.lastError.length > 0) {
++                continuityCameraPrompt.subtitle = continuitycamera.plugin.lastError;
++                continuityCameraPrompt.visible = true;
++            }
++        }
++    }
++
+     contentItem: ColumnLayout {
+         spacing: Kirigami.Units.smallSpacing
+ 
+diff --git a/plugins/continuity_camera/CMakeLists.txt b/plugins/continuity_camera/CMakeLists.txt
+index 0cd43aa080f5639b0f9db04588f1a7efa79d08f3..472695bbeedcb82fcfac2f8ad9297f69fddaef52 100644
+--- a/plugins/continuity_camera/CMakeLists.txt
++++ b/plugins/continuity_camera/CMakeLists.txt
+@@ -39,6 +39,7 @@ target_link_libraries(kdeconnect-continuitycamera-bridge PRIVATE
+     PkgConfig::GStreamer
+ )
+ install(TARGETS kdeconnect-continuitycamera-bridge ${KDECONNECT_INSTALL_TARGETS_DEFAULT_ARGS})
++install(FILES "kdeconnect_continuitycamera_config.qml" DESTINATION ${KDE_INSTALL_DATADIR}/kdeconnect)
+ 
+ if(BUILD_TESTING)
+     find_package(Qt6 ${QT_MIN_VERSION} REQUIRED COMPONENTS Test)
+diff --git a/plugins/continuity_camera/kdeconnect_continuitycamera_config.qml b/plugins/continuity_camera/kdeconnect_continuitycamera_config.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..b789e6508cc3323e9e88857c34594683def927d8
+--- /dev/null
++++ b/plugins/continuity_camera/kdeconnect_continuitycamera_config.qml
+@@ -0,0 +1,131 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Dmitriy Volkov <dennshield@duck.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++import QtQuick
++import QtQuick.Controls as QQC2
++import QtQuick.Dialogs
++import QtQuick.Layouts
++import QtCore
++import org.kde.kdeconnect 1.0
++import org.kde.kirigami as Kirigami
++
++Kirigami.ScrollablePage {
++    id: root
++
++    property string device
++
++    function loadValues() {
++        widthSpin.value = config.getInt("defaultWidth", 1280)
++        heightSpin.value = config.getInt("defaultHeight", 720)
++        fpsSpin.value = config.getInt("defaultFps", 30)
++        includeMicCheck.checked = config.getBool("defaultIncludeMic", true)
++        captureDirField.text = config.getString("captureDownloadDir", "")
++        enableV4l2Check.checked = config.getBool("enableV4l2Loopback", false)
++        v4l2DeviceField.text = config.getString("v4l2DevicePath", "")
++    }
++
++    function saveTextFields() {
++        config.set("captureDownloadDir", captureDirField.text.trim())
++        config.set("v4l2DevicePath", v4l2DeviceField.text.trim())
++    }
++
++    actions: Kirigami.Action {
++        icon.name: "dialog-ok"
++        text: i18nd("kdeconnect-plugins", "Apply")
++        onTriggered: root.saveTextFields()
++    }
++
++    Component.onCompleted: loadValues()
++
++    Kirigami.FormLayout {
++        FolderDialog {
++            id: folderDialog
++            currentFolder: captureDirField.text.length > 0
++                ? "file://" + captureDirField.text
++                : StandardPaths.writableLocation(StandardPaths.DownloadLocation)
++            onAccepted: {
++                captureDirField.text = selectedFolder.toString().replace("file://", "")
++                config.set("captureDownloadDir", captureDirField.text.trim())
++            }
++        }
++
++        KdeConnectPluginConfig {
++            id: config
++            deviceId: root.device
++            pluginName: "kdeconnect_continuitycamera"
++            onConfigChanged: root.loadValues()
++        }
++
++        QQC2.SpinBox {
++            id: widthSpin
++            Kirigami.FormData.label: i18nd("kdeconnect-plugins", "Default video width:")
++            from: 320
++            to: 1920
++            stepSize: 16
++            onValueModified: config.set("defaultWidth", value)
++        }
++
++        QQC2.SpinBox {
++            id: heightSpin
++            Kirigami.FormData.label: i18nd("kdeconnect-plugins", "Default video height:")
++            from: 240
++            to: 1920
++            stepSize: 16
++            onValueModified: config.set("defaultHeight", value)
++        }
++
++        QQC2.SpinBox {
++            id: fpsSpin
++            Kirigami.FormData.label: i18nd("kdeconnect-plugins", "Default frame rate (FPS):")
++            from: 10
++            to: 60
++            onValueModified: config.set("defaultFps", value)
++        }
++
++        QQC2.CheckBox {
++            id: includeMicCheck
++            text: i18nd("kdeconnect-plugins", "Include phone microphone stream by default")
++            onClicked: config.set("defaultIncludeMic", checked)
++        }
++
++        RowLayout {
++            Kirigami.FormData.label: i18nd("kdeconnect-plugins", "Save captures in:")
++
++            QQC2.TextField {
++                id: captureDirField
++                placeholderText: i18nd("kdeconnect-plugins", "Default Downloads folder")
++                onEditingFinished: config.set("captureDownloadDir", text.trim())
++            }
++
++            QQC2.Button {
++                icon.name: "document-open"
++                onClicked: folderDialog.open()
++            }
++        }
++
++        QQC2.CheckBox {
++            id: enableV4l2Check
++            text: i18nd("kdeconnect-plugins", "Enable optional legacy v4l2loopback mirror")
++            onClicked: config.set("enableV4l2Loopback", checked)
++        }
++
++        QQC2.TextField {
++            id: v4l2DeviceField
++            Kirigami.FormData.label: i18nd("kdeconnect-plugins", "v4l2loopback device path:")
++            enabled: enableV4l2Check.checked
++            placeholderText: i18nd("kdeconnect-plugins", "Auto-match \"KDE Connect\" card or enter /dev/videoN")
++            onEditingFinished: config.set("v4l2DevicePath", text.trim())
++        }
++
++        QQC2.Label {
++            Layout.fillWidth: true
++            wrapMode: Text.WordWrap
++            font: Kirigami.Theme.smallFont
++            opacity: 0.75
++            text: i18nd("kdeconnect-plugins", "PipeWire camera output is always active. Legacy v4l2loopback mirroring runs in an isolated pipeline and only targets a dedicated KDE Connect loopback device or explicit /dev/video path.")
++        }
++    }
++}

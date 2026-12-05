@@ -1,0 +1,271 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dmitriy Volkov <dennshield@duck.com>
+Date: Sat, 5 Dec 2026 14:02:01 +0500
+Subject: [PATCH 2/2] otp_autofill: initialize SMS baseline before observers
+ and deduplicate same-timestamp messages by UID
+
+
+diff --git a/src/main/java/org/kde/kdeconnect/helpers/SMSHelper.kt b/src/main/java/org/kde/kdeconnect/helpers/SMSHelper.kt
+index 25217ae672a408f503854ce6f89c3d13e91986e9..e34eeb8ce4923992433f560699fdda240041bda2 100644
+--- a/src/main/java/org/kde/kdeconnect/helpers/SMSHelper.kt
++++ b/src/main/java/org/kde/kdeconnect/helpers/SMSHelper.kt
+@@ -873,7 +873,7 @@ object SMSHelper {
+         val type: Int,
+         val read: Int,
+         private val threadID: ThreadID,
+-        private val uID: Long,
++        internal val uID: Long,
+         val event: Int,
+         private val subscriptionID: Int,
+         private val attachments: List<Attachment>?
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/sms/SMSPlugin.kt b/src/main/java/org/kde/kdeconnect/plugins/sms/SMSPlugin.kt
+index 60429ca6f1cca2fda1bd81fcd8a77a2b9daf22ef..46f322ce04e874f7cea571f36835b4f993cc92ce 100644
+--- a/src/main/java/org/kde/kdeconnect/plugins/sms/SMSPlugin.kt
++++ b/src/main/java/org/kde/kdeconnect/plugins/sms/SMSPlugin.kt
+@@ -49,6 +49,7 @@ class SMSPlugin : Plugin() {
+      * Keep track of the most-recently-seen message so that we can query for later ones as they arrive
+      */
+     private var mostRecentTimestamp: Long = 0
++    private var seenUidsAtWatermark: Set<Long> = emptySet()
+ 
+     // Since the mostRecentTimestamp is accessed both from the plugin's thread and the ContentObserver
+     // thread, make sure that access is coherent
+@@ -114,13 +115,15 @@ class SMSPlugin : Plugin() {
+         try {
+             val queryFloor = SmsRealtimePushHelper.queryFloorTimestamp(mostRecentTimestamp)
+             val messages: List<SMSHelper.Message> = getMessagesInRange(context, null, queryFloor, null, false)
+-            val (newMostRecentTimestamp, selected) = SmsRealtimePushHelper.selectMessagesToPush(
++            val selection = SmsRealtimePushHelper.selectMessagesToPush(
+                 candidates = messages,
+                 previousTimestamp = mostRecentTimestamp,
++                seenUidsAtWatermark = seenUidsAtWatermark,
+                 haveMessagesBeenRequested = haveMessagesBeenRequested,
+             )
+-            mostRecentTimestamp = newMostRecentTimestamp
+-            toSend = selected
++            mostRecentTimestamp = selection.updatedTimestamp
++            seenUidsAtWatermark = selection.updatedSeenUidsAtWatermark
++            toSend = selection.selected
+         } finally {
+             mostRecentTimestampLock.unlock()
+         }
+@@ -136,23 +139,30 @@ class SMSPlugin : Plugin() {
+     override val permissionExplanation: Int = R.string.telepathy_permission_explanation
+ 
+     override fun onCreate() {
+-        val refreshFilter = IntentFilter(Transaction.REFRESH)
+-        refreshFilter.priority = 500
+-        ContextCompat.registerReceiver(context, messagesUpdateReceiver, refreshFilter, ContextCompat.RECEIVER_EXPORTED)
+-
+-        context.contentResolver.registerContentObserver(SMSHelper.mConversationUri, true, messageObserver)
+-
+-        // To see debug messages for Klinker library, uncomment the below line
+-        //Log.setDebug(true)
++        // Initialize baseline watermark before registering observers so early events cannot dump full SMS history.
+         mostRecentTimestampLock.lock()
+         try {
++            val newestDbTs = getNewestMessageTimestamp(context)
+             mostRecentTimestamp = SmsRealtimePushHelper.initialBaselineTimestamp(
+-                getNewestMessageTimestamp(context),
++                newestDbTs,
+                 System.currentTimeMillis(),
+             )
++            seenUidsAtWatermark = if (newestDbTs > 0L) {
++                getMessagesInRange(context, null, newestDbTs, null, false)
++                    .filter { it.date == newestDbTs }
++                    .mapTo(HashSet()) { it.uID }
++            } else {
++                emptySet()
++            }
+         } finally {
+             mostRecentTimestampLock.unlock()
+         }
++
++        val refreshFilter = IntentFilter(Transaction.REFRESH)
++        refreshFilter.priority = 500
++        ContextCompat.registerReceiver(context, messagesUpdateReceiver, refreshFilter, ContextCompat.RECEIVER_EXPORTED)
++
++        context.contentResolver.registerContentObserver(SMSHelper.mConversationUri, true, messageObserver)
+     }
+ 
+     override fun onDestroy() {
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/sms/SmsRealtimePushHelper.kt b/src/main/java/org/kde/kdeconnect/plugins/sms/SmsRealtimePushHelper.kt
+index 83892dd42db6db2b5aa1c58267cc207c7ac3aeeb..7e0ed1d415d5f69ea6b3968508e76912822175d5 100644
+--- a/src/main/java/org/kde/kdeconnect/plugins/sms/SmsRealtimePushHelper.kt
++++ b/src/main/java/org/kde/kdeconnect/plugins/sms/SmsRealtimePushHelper.kt
+@@ -11,6 +11,12 @@ import org.kde.kdeconnect.helpers.SMSHelper
+ internal object SmsRealtimePushHelper {
+     private const val EMPTY_DB_GRACE_MS = 5_000L
+ 
++    data class SelectionResult(
++        val updatedTimestamp: Long,
++        val updatedSeenUidsAtWatermark: Set<Long>,
++        val selected: List<SMSHelper.Message>,
++    )
++
+     fun initialBaselineTimestamp(dbNewestTimestamp: Long, nowMs: Long): Long {
+         if (dbNewestTimestamp > 0L) {
+             return dbNewestTimestamp
+@@ -19,31 +25,38 @@ internal object SmsRealtimePushHelper {
+     }
+ 
+     fun queryFloorTimestamp(mostRecentTimestamp: Long): Long {
+-        return if (mostRecentTimestamp < Long.MAX_VALUE) {
+-            mostRecentTimestamp + 1L
+-        } else {
+-            Long.MAX_VALUE
+-        }
++        return maxOf(0L, mostRecentTimestamp)
+     }
+ 
+     fun selectMessagesToPush(
+         candidates: List<SMSHelper.Message>,
+         previousTimestamp: Long,
++        seenUidsAtWatermark: Set<Long>,
+         haveMessagesBeenRequested: Boolean,
+-    ): Pair<Long, List<SMSHelper.Message>> {
+-        val strictlyNewer = candidates.filter { it.date > previousTimestamp }
+-        if (strictlyNewer.isEmpty()) {
+-            return previousTimestamp to emptyList()
++    ): SelectionResult {
++        val unseenNew = candidates.filter { msg ->
++            msg.date > previousTimestamp || (msg.date == previousTimestamp && msg.uID !in seenUidsAtWatermark)
++        }
++        if (unseenNew.isEmpty()) {
++            return SelectionResult(previousTimestamp, seenUidsAtWatermark, emptyList())
++        }
++
++        val updatedTimestamp = maxOf(previousTimestamp, unseenNew.maxOf { it.date })
++        val updatedSeenUids = if (updatedTimestamp > previousTimestamp) {
++            unseenNew.filter { it.date == updatedTimestamp }.mapTo(HashSet()) { it.uID }
++        } else {
++            HashSet(seenUidsAtWatermark).apply {
++                unseenNew.filter { it.date == updatedTimestamp }.forEach { add(it.uID) }
++            }
+         }
+ 
+-        val updatedTimestamp = strictlyNewer.maxOf { it.date }
+         if (haveMessagesBeenRequested) {
+-            return updatedTimestamp to strictlyNewer
++            return SelectionResult(updatedTimestamp, updatedSeenUids, unseenNew)
+         }
+ 
+-        val inboxOnly = strictlyNewer.filter {
++        val inboxOnly = unseenNew.filter {
+             it.type == Telephony.TextBasedSmsColumns.MESSAGE_TYPE_INBOX && it.body.isNotEmpty()
+         }
+-        return updatedTimestamp to inboxOnly
++        return SelectionResult(updatedTimestamp, updatedSeenUids, inboxOnly)
+     }
+ }
+diff --git a/src/test/java/org/kde/kdeconnect/plugins/sms/SmsRealtimePushHelperTest.kt b/src/test/java/org/kde/kdeconnect/plugins/sms/SmsRealtimePushHelperTest.kt
+index 136c4b0011a27069c1b9d466161b7e420d281592..a98524abd6e38a4671e872e811968f61f9790a4c 100644
+--- a/src/test/java/org/kde/kdeconnect/plugins/sms/SmsRealtimePushHelperTest.kt
++++ b/src/test/java/org/kde/kdeconnect/plugins/sms/SmsRealtimePushHelperTest.kt
+@@ -16,6 +16,7 @@ class SmsRealtimePushHelperTest {
+     private fun fakeMessage(
+         body: String,
+         date: Long,
++        uid: Long = date,
+         type: Int = Telephony.TextBasedSmsColumns.MESSAGE_TYPE_INBOX,
+     ): SMSHelper.Message = SMSHelper.Message(
+         addresses = listOf(SMSHelper.Address("32665")),
+@@ -24,7 +25,7 @@ class SmsRealtimePushHelperTest {
+         type = type,
+         read = 0,
+         threadID = SMSHelper.ThreadID(1L),
+-        uID = date,
++        uID = uid,
+         event = SMSHelper.Message.EVENT_TEXT_MESSAGE,
+         subscriptionID = -1,
+         attachments = null,
+@@ -35,47 +36,66 @@ class SmsRealtimePushHelperTest {
+         assertEquals(95_000L, SmsRealtimePushHelper.initialBaselineTimestamp(Long.MIN_VALUE, 100_000L))
+         assertEquals(0L, SmsRealtimePushHelper.initialBaselineTimestamp(0L, 1_000L))
+         assertEquals(50_000L, SmsRealtimePushHelper.initialBaselineTimestamp(50_000L, 100_000L))
+-        assertEquals(50_001L, SmsRealtimePushHelper.queryFloorTimestamp(50_000L))
+-        assertEquals(Long.MAX_VALUE, SmsRealtimePushHelper.queryFloorTimestamp(Long.MAX_VALUE))
++        assertEquals(50_000L, SmsRealtimePushHelper.queryFloorTimestamp(50_000L))
++        assertEquals(0L, SmsRealtimePushHelper.queryFloorTimestamp(-5L))
+     }
+ 
+     @Test
+-    fun unsolicitedPushSelectsStrictlyNewerInboxMessagesOnly() {
++    fun unsolicitedPushHandlesSameTimestampDistinctUidWithoutDuplicates() {
+         val previous = 1_000L
+-        val sameTs = fakeMessage("Old code 111111", date = 1_000L)
+-        val sentMsg = fakeMessage("Sent verification 222222", date = 1_100L, type = Telephony.TextBasedSmsColumns.MESSAGE_TYPE_SENT)
+-        val emptyMsg = fakeMessage("", date = 1_200L)
+-        val inboxOtp = fakeMessage("Your verification code is 582941", date = 1_300L)
++        val alreadySeen = fakeMessage("Old code 111111", date = 1_000L, uid = 10L)
++        val sameTsNewOtp = fakeMessage("Burst code 999888", date = 1_000L, uid = 11L)
++        val sentMsg = fakeMessage("Sent verification 222222", date = 1_100L, uid = 12L, type = Telephony.TextBasedSmsColumns.MESSAGE_TYPE_SENT)
++        val emptyMsg = fakeMessage("", date = 1_200L, uid = 13L)
++        val inboxOtp = fakeMessage("Your verification code is 582941", date = 1_300L, uid = 14L)
+ 
+-        val (updatedTs, selected) = SmsRealtimePushHelper.selectMessagesToPush(
+-            candidates = listOf(sameTs, sentMsg, emptyMsg, inboxOtp),
++        val first = SmsRealtimePushHelper.selectMessagesToPush(
++            candidates = listOf(alreadySeen, sameTsNewOtp, sentMsg, emptyMsg, inboxOtp),
+             previousTimestamp = previous,
++            seenUidsAtWatermark = setOf(10L),
+             haveMessagesBeenRequested = false,
+         )
+-        assertEquals(1_300L, updatedTs)
+-        assertEquals(1, selected.size)
+-        assertEquals("Your verification code is 582941", selected.first().body)
++        assertEquals(1_300L, first.updatedTimestamp)
++        assertEquals(setOf(14L), first.updatedSeenUidsAtWatermark)
++        assertEquals(2, first.selected.size)
++        assertEquals("Burst code 999888", first.selected[0].body)
++        assertEquals("Your verification code is 582941", first.selected[1].body)
+ 
+-        val (unchangedTs, duplicateRun) = SmsRealtimePushHelper.selectMessagesToPush(
+-            candidates = listOf(inboxOtp),
+-            previousTimestamp = updatedTs,
++        // Same-timestamp new UID arriving at 1300ms must still be delivered without resending uid=14.
++        val secondOtpSameMs = fakeMessage("Second code 444555", date = 1_300L, uid = 15L)
++        val second = SmsRealtimePushHelper.selectMessagesToPush(
++            candidates = listOf(inboxOtp, secondOtpSameMs),
++            previousTimestamp = first.updatedTimestamp,
++            seenUidsAtWatermark = first.updatedSeenUidsAtWatermark,
+             haveMessagesBeenRequested = false,
+         )
+-        assertEquals(1_300L, unchangedTs)
+-        assertTrue(duplicateRun.isEmpty())
++        assertEquals(1_300L, second.updatedTimestamp)
++        assertEquals(setOf(14L, 15L), second.updatedSeenUidsAtWatermark)
++        assertEquals(1, second.selected.size)
++        assertEquals("Second code 444555", second.selected.first().body)
++
++        // Re-running with no new UID produces empty selection.
++        val third = SmsRealtimePushHelper.selectMessagesToPush(
++            candidates = listOf(inboxOtp, secondOtpSameMs),
++            previousTimestamp = second.updatedTimestamp,
++            seenUidsAtWatermark = second.updatedSeenUidsAtWatermark,
++            haveMessagesBeenRequested = false,
++        )
++        assertTrue(third.selected.isEmpty())
+     }
+ 
+     @Test
+-    fun requestedModeForwardsAllStrictlyNewerMessages() {
+-        val sentMsg = fakeMessage("Outbound reply", date = 2_000L, type = Telephony.TextBasedSmsColumns.MESSAGE_TYPE_SENT)
+-        val inboxMsg = fakeMessage("Inbound reply", date = 2_100L, type = Telephony.TextBasedSmsColumns.MESSAGE_TYPE_INBOX)
++    fun requestedModeForwardsAllNewMessages() {
++        val sentMsg = fakeMessage("Outbound reply", date = 2_000L, uid = 20L, type = Telephony.TextBasedSmsColumns.MESSAGE_TYPE_SENT)
++        val inboxMsg = fakeMessage("Inbound reply", date = 2_100L, uid = 21L, type = Telephony.TextBasedSmsColumns.MESSAGE_TYPE_INBOX)
+ 
+-        val (updatedTs, selected) = SmsRealtimePushHelper.selectMessagesToPush(
++        val result = SmsRealtimePushHelper.selectMessagesToPush(
+             candidates = listOf(sentMsg, inboxMsg),
+             previousTimestamp = 1_900L,
++            seenUidsAtWatermark = emptySet(),
+             haveMessagesBeenRequested = true,
+         )
+-        assertEquals(2_100L, updatedTs)
+-        assertEquals(2, selected.size)
++        assertEquals(2_100L, result.updatedTimestamp)
++        assertEquals(2, result.selected.size)
+     }
+ }

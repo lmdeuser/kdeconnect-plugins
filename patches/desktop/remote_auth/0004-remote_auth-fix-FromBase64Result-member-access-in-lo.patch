@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dmitriy Volkov <dennshield@duck.com>
+Date: Sat, 5 Dec 2026 16:03:51 +0500
+Subject: [PATCH 4/4] remote_auth: fix FromBase64Result member access in
+ loadPinnedKeyFromConfig
+
+
+diff --git a/plugins/remote_auth/remoteauthplugin.cpp b/plugins/remote_auth/remoteauthplugin.cpp
+index 3fc95f9a610b6e7058458d4d11f5f27e7cd9604c..2d540f17f03de01c4e12d4df9d99e1799b66b3fa 100644
+--- a/plugins/remote_auth/remoteauthplugin.cpp
++++ b/plugins/remote_auth/remoteauthplugin.cpp
+@@ -38,8 +38,8 @@ void RemoteAuthPlugin::loadPinnedKeyFromConfig()
+         return;
+     }
+     const auto decoded = QByteArray::fromBase64Encoding(b64.toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
+-    if (decoded && !decoded->isEmpty()) {
+-        m_manager.setPinnedPublicKey(*decoded);
++    if (decoded && !decoded.decoded.isEmpty()) {
++        m_manager.setPinnedPublicKey(decoded.decoded);
+     } else {
+         m_manager.clearPinnedPublicKey();
+     }

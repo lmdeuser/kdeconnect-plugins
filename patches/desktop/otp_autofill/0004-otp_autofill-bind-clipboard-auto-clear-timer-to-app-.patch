@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dmitriy Volkov <dennshield@duck.com>
+Date: Sat, 5 Dec 2026 13:45:40 +0500
+Subject: [PATCH 4/5] otp_autofill: bind clipboard auto-clear timer to app
+ lifetime with generation guard
+
+
+diff --git a/plugins/notifications/notificationsplugin.cpp b/plugins/notifications/notificationsplugin.cpp
+index 4d9b52eb4589f2b854f2137918f49fecb687b3e9..8034fb9beae12023ce390941cbf718979bae9a2d 100644
+--- a/plugins/notifications/notificationsplugin.cpp
++++ b/plugins/notifications/notificationsplugin.cpp
+@@ -20,6 +20,7 @@
+ #include <private/qtx11extras_p.h>
+ #endif
+ 
++#include <QCoreApplication>
+ #include <QDateTime>
+ #include <QMimeData>
+ #include <QPointer>
+@@ -208,7 +209,13 @@ void NotificationsPlugin::sendAction(const QString &key, const QString &action)
+ 
+ namespace
+ {
+-void writeOtpToClipboard(const QString &code, bool markSecret)
++quint64 &otpClipboardGeneration()
++{
++    static quint64 gen = 0;
++    return gen;
++}
++
++quint64 writeOtpToClipboard(const QString &code, bool markSecret)
+ {
+     auto mimeData = new QMimeData;
+     mimeData->setText(code);
+@@ -216,6 +223,7 @@ void writeOtpToClipboard(const QString &code, bool markSecret)
+         mimeData->setData(QStringLiteral("x-kde-passwordManagerHint"), QByteArrayLiteral("secret"));
+     }
+     KSystemClipboard::instance()->setMimeData(mimeData, QClipboard::Clipboard);
++    return ++otpClipboardGeneration();
+ }
+ }
+ 
+@@ -245,17 +253,23 @@ void NotificationsPlugin::commitAutoCopiedOtp(const QString &sourceKey, const QS
+     m_lastAutoCopiedSourceKey = sourceKey;
+     m_lastAutoCopiedCode = code;
+     m_lastAutoCopiedEpochMs = nowMs;
+-    writeOtpToClipboard(code, true);
++    const quint64 clearGen = writeOtpToClipboard(code, true);
+ 
+-    QPointer<NotificationsPlugin> guard(this);
+-    QTimer::singleShot(60000, this, [guard, code] {
+-        if (!guard) {
++    auto clearClipboard = [clearGen, code] {
++        if (otpClipboardGeneration() != clearGen) {
+             return;
+         }
+-        if (KSystemClipboard::instance()->text(QClipboard::Clipboard) == code) {
+-            KSystemClipboard::instance()->clear(QClipboard::Clipboard);
++        if (auto *clipboard = KSystemClipboard::instance()) {
++            if (clipboard->text(QClipboard::Clipboard) == code) {
++                clipboard->clear(QClipboard::Clipboard);
++            }
+         }
+-    });
++    };
++    if (QObject *app = QCoreApplication::instance()) {
++        QTimer::singleShot(60000, app, clearClipboard);
++    } else {
++        QTimer::singleShot(60000, clearClipboard);
++    }
+ }
+ 
+ void NotificationsPlugin::maybeAutoCopyAuthCode(Notification *noti)

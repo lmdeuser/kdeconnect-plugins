@@ -1,0 +1,742 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dmitriy Volkov <dennshield@duck.com>
+Date: Sat, 5 Dec 2026 13:49:10 +0500
+Subject: [PATCH 5/5] continuity_camera: require interactive consent, fix
+ FGS/error reporting, and persist scan pages
+
+
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/continuitycamera/CameraH264Encoder.kt b/src/main/java/org/kde/kdeconnect/plugins/continuitycamera/CameraH264Encoder.kt
+index cec15245590b14a9e57e50378dd8f6511384484c..7fed1ec039c3a9f884187b93a896a9edda8e4ad0 100644
+--- a/src/main/java/org/kde/kdeconnect/plugins/continuitycamera/CameraH264Encoder.kt
++++ b/src/main/java/org/kde/kdeconnect/plugins/continuitycamera/CameraH264Encoder.kt
+@@ -53,6 +53,7 @@ class CameraH264Encoder(
+ 
+     private val stopRequested = AtomicBoolean(false)
+     private val lastPtsUs = AtomicLong(0L)
++    private val cameraOpenGeneration = AtomicLong(0L)
+     private val cameraLock = Any()
+ 
+     @Volatile
+@@ -101,7 +102,7 @@ class CameraH264Encoder(
+             val handler = Handler(cThread.looper)
+             cameraHandler = handler
+ 
+-            openCamera(config.lens, surface, handler)
++            openCamera(config.lens, surface, handler, cameraOpenGeneration.incrementAndGet())
+ 
+             val audioStarted = if (enableMic &&
+                 ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+@@ -135,16 +136,18 @@ class CameraH264Encoder(
+         val surface = inputSurface ?: return
+         val handler = cameraHandler ?: return
+         if (stopRequested.get()) return
++        val targetGen = cameraOpenGeneration.incrementAndGet()
+ 
+         handler.post {
+-            if (stopRequested.get()) return@post
++            if (stopRequested.get() || targetGen != cameraOpenGeneration.get()) return@post
+             closeCameraOnlyLocked()
+-            openCamera(ContinuityCameraProtocol.normalizeLens(newLens), surface, handler)
++            openCamera(ContinuityCameraProtocol.normalizeLens(newLens), surface, handler, targetGen)
+         }
+     }
+ 
+     fun stop() {
+         stopRequested.set(true)
++        cameraOpenGeneration.incrementAndGet()
+ 
+         val cThread = cameraThread
+         val cHandler = cameraHandler
+@@ -249,7 +252,10 @@ class CameraH264Encoder(
+     }
+ 
+     @SuppressLint("MissingPermission")
+-    private fun openCamera(lens: String, surface: Surface, handler: Handler) {
++    private fun openCamera(lens: String, surface: Surface, handler: Handler, openGen: Long) {
++        if (stopRequested.get() || openGen != cameraOpenGeneration.get()) {
++            return
++        }
+         if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+             onFatalError("CAMERA permission not granted")
+             return
+@@ -276,7 +282,7 @@ class CameraH264Encoder(
+                     override fun onOpened(camera: CameraDevice) {
+                         var shouldCreate = false
+                         synchronized(cameraLock) {
+-                            if (stopRequested.get()) {
++                            if (stopRequested.get() || openGen != cameraOpenGeneration.get()) {
+                                 try {
+                                     camera.close()
+                                 } catch (_: Exception) {
+@@ -293,21 +299,26 @@ class CameraH264Encoder(
+                             }
+                         }
+                         if (shouldCreate) {
+-                            createRepeatingSession(camera, surface, handler)
++                            createRepeatingSession(camera, surface, handler, openGen)
+                         }
+                     }
+ 
+                     override fun onDisconnected(camera: CameraDevice) {
++                        var wasCurrent = false
+                         synchronized(cameraLock) {
+                             if (cameraDevice === camera) {
+                                 cameraDevice = null
+                                 captureSession = null
++                                wasCurrent = true
+                             }
+                         }
+                         try {
+                             camera.close()
+                         } catch (_: Exception) {
+                         }
++                        if (!stopRequested.get() && openGen == cameraOpenGeneration.get() && wasCurrent) {
++                            onFatalError("Camera disconnected")
++                        }
+                     }
+ 
+                     override fun onError(camera: CameraDevice, error: Int) {
+@@ -321,16 +332,20 @@ class CameraH264Encoder(
+                             camera.close()
+                         } catch (_: Exception) {
+                         }
+-                        if (!stopRequested.get()) {
++                        if (!stopRequested.get() && openGen == cameraOpenGeneration.get()) {
+                             onFatalError("Camera error $error")
+                         }
+                     }
+                 },
+             )
+         } catch (e: CameraAccessException) {
+-            onFatalError("CameraAccessException: ${e.message}")
++            if (!stopRequested.get() && openGen == cameraOpenGeneration.get()) {
++                onFatalError("CameraAccessException: ${e.message}")
++            }
+         } catch (e: SecurityException) {
+-            onFatalError("Camera security exception: ${e.message}")
++            if (!stopRequested.get() && openGen == cameraOpenGeneration.get()) {
++                onFatalError("Camera security exception: ${e.message}")
++            }
+         }
+     }
+ 
+@@ -346,7 +361,7 @@ class CameraH264Encoder(
+         return fallback
+     }
+ 
+-    private fun createRepeatingSession(camera: CameraDevice, surface: Surface, handler: Handler) {
++    private fun createRepeatingSession(camera: CameraDevice, surface: Surface, handler: Handler, openGen: Long) {
+         try {
+             val sessionCfg = SessionConfiguration(
+                 SessionConfiguration.SESSION_REGULAR,
+@@ -356,7 +371,7 @@ class CameraH264Encoder(
+                     override fun onConfigured(session: CameraCaptureSession) {
+                         var active = false
+                         synchronized(cameraLock) {
+-                            if (stopRequested.get() || cameraDevice !== camera) {
++                            if (stopRequested.get() || openGen != cameraOpenGeneration.get() || cameraDevice !== camera) {
+                                 try {
+                                     session.close()
+                                 } catch (_: Exception) {
+@@ -373,12 +388,14 @@ class CameraH264Encoder(
+                             }
+                             session.setRepeatingRequest(req.build(), null, handler)
+                         } catch (e: Exception) {
+-                            if (!stopRequested.get()) onFatalError("Capture request failed: ${e.message}")
++                            if (!stopRequested.get() && openGen == cameraOpenGeneration.get()) {
++                                onFatalError("Capture request failed: ${e.message}")
++                            }
+                         }
+                     }
+ 
+                     override fun onConfigureFailed(session: CameraCaptureSession) {
+-                        if (!stopRequested.get()) {
++                        if (!stopRequested.get() && openGen == cameraOpenGeneration.get()) {
+                             onFatalError("Camera session configuration failed")
+                         }
+                     }
+@@ -386,9 +403,11 @@ class CameraH264Encoder(
+             )
+             camera.createCaptureSession(sessionCfg)
+         } catch (e: CameraAccessException) {
+-            onFatalError("Failed creating capture session: ${e.message}")
++            if (!stopRequested.get() && openGen == cameraOpenGeneration.get()) {
++                onFatalError("Failed creating capture session: ${e.message}")
++            }
+         } catch (e: IllegalStateException) {
+-            if (!stopRequested.get()) {
++            if (!stopRequested.get() && openGen == cameraOpenGeneration.get()) {
+                 onFatalError("Camera closed before session creation: ${e.message}")
+             }
+         }
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/continuitycamera/ContinuityCameraCaptureActivity.kt b/src/main/java/org/kde/kdeconnect/plugins/continuitycamera/ContinuityCameraCaptureActivity.kt
+index 57d45a41cf519e2f9bb1b098d70b5c9908f65d8d..fb3a732ed4301acf36a20e832dbd452124286bd8 100644
+--- a/src/main/java/org/kde/kdeconnect/plugins/continuitycamera/ContinuityCameraCaptureActivity.kt
++++ b/src/main/java/org/kde/kdeconnect/plugins/continuitycamera/ContinuityCameraCaptureActivity.kt
+@@ -37,6 +37,7 @@ import android.view.ViewGroup
+ import android.widget.Button
+ import android.widget.FrameLayout
+ import android.widget.LinearLayout
++import android.widget.TextView
+ import androidx.annotation.RequiresApi
+ import androidx.appcompat.app.AppCompatActivity
+ import androidx.core.content.ContextCompat
+@@ -44,6 +45,8 @@ import androidx.core.content.getSystemService
+ import org.kde.kdeconnect.KdeConnect
+ import org.kde.kdeconnect_tp.R
+ import java.io.ByteArrayOutputStream
++import java.io.File
++import java.util.UUID
+ import java.util.concurrent.CountDownLatch
+ import java.util.concurrent.Executor
+ import java.util.concurrent.TimeUnit
+@@ -57,8 +60,12 @@ class ContinuityCameraCaptureActivity : AppCompatActivity() {
+     private var closing = false
+ 
+     private var deviceId: String = ""
++    private var deviceName: String = ""
+     private var mode: String = MODE_PHOTO
+-    private var scanPages = mutableListOf<ByteArray>()
++    private var consentResolved: Boolean = false
++    private var pdfSending: Boolean = false
++    private var scanSessionId: String = ""
++    private var scanPagePaths = ArrayList<String>()
+ 
+     private lateinit var textureView: TextureView
+     private var addPageBtn: Button? = null
+@@ -81,39 +88,36 @@ class ContinuityCameraCaptureActivity : AppCompatActivity() {
+     private var previewSurface: Surface? = null
+ 
+     override fun onCreate(savedInstanceState: Bundle?) {
+-        setShowWhenLocked(true)
+-        setTurnScreenOn(true)
+         super.onCreate(savedInstanceState)
+ 
+         deviceId = intent.getStringExtra(EXTRA_DEVICE_ID).orEmpty()
++        deviceName = intent.getStringExtra(EXTRA_DEVICE_NAME).orEmpty().ifBlank { deviceId }
+         mode = intent.getStringExtra(EXTRA_MODE) ?: MODE_PHOTO
++        consentResolved = savedInstanceState?.getBoolean(STATE_CONSENT_RESOLVED, false) ?: false
++        scanSessionId = savedInstanceState?.getString(STATE_SCAN_SESSION_ID).orEmpty().ifBlank {
++            UUID.randomUUID().toString()
++        }
++        savedInstanceState?.getStringArrayList(STATE_SCAN_PAGE_PATHS)?.let { restored ->
++            scanPagePaths = ArrayList(restored.filter { path -> File(path).isFile })
++        }
+         if (deviceId.isNotEmpty()) {
+             getSystemService<NotificationManager>()?.cancel(ContinuityCameraPlugin.captureNotificationIdFor(deviceId))
+         }
+         if (deviceId.isEmpty() ||
+             ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
+         ) {
++            if (deviceId.isNotEmpty() && mode == MODE_STREAM_CONSENT) {
++                consentResolved = true
++                KdeConnect.getInstance()
++                    .getDevicePlugin(deviceId, ContinuityCameraPlugin::class.java)
++                    ?.onServiceStreamStopped(isError = true, reason = "Camera permission not granted on Android device")
++            }
+             finish()
+             return
+         }
+ 
+         if (mode == MODE_STREAM_CONSENT) {
+-            val cfg = ContinuityCameraProtocol.clampConfig(
+-                maxWidth = intent.getIntExtra(EXTRA_WIDTH, 1280),
+-                maxHeight = intent.getIntExtra(EXTRA_HEIGHT, 720),
+-                fps = intent.getIntExtra(EXTRA_FPS, 30),
+-                includeMic = intent.getBooleanExtra(EXTRA_INCLUDE_MIC, true),
+-                lens = intent.getStringExtra(EXTRA_LENS),
+-            )
+-            try {
+-                ContextCompat.startForegroundService(
+-                    this,
+-                    ContinuityCameraService.createStartIntent(this, deviceId, cfg),
+-                )
+-            } catch (e: Exception) {
+-                Log.w(TAG, "Stream consent foreground service launch failed: ${e.message}")
+-            }
+-            finish()
++            showStreamConsentUi()
+             return
+         }
+ 
+@@ -132,12 +136,12 @@ class ContinuityCameraCaptureActivity : AppCompatActivity() {
+ 
+         if (mode == MODE_SCAN) {
+             val addBtn = Button(this).apply {
+-                text = getString(R.string.continuitycamera_btn_add_page, 0)
++                text = getString(R.string.continuitycamera_btn_add_page, scanPagePaths.size)
+                 setOnClickListener { triggerStillCapture() }
+             }
+             val sendBtn = Button(this).apply {
+-                text = getString(R.string.continuitycamera_btn_send_pdf, 0)
+-                isEnabled = false
++                text = getString(R.string.continuitycamera_btn_send_pdf, scanPagePaths.size)
++                isEnabled = scanPagePaths.isNotEmpty()
+                 setOnClickListener { finishAndSendPdf() }
+             }
+             addPageBtn = addBtn
+@@ -183,6 +187,109 @@ class ContinuityCameraCaptureActivity : AppCompatActivity() {
+         }
+     }
+ 
++    override fun onSaveInstanceState(outState: Bundle) {
++        super.onSaveInstanceState(outState)
++        outState.putBoolean(STATE_CONSENT_RESOLVED, consentResolved)
++        outState.putString(STATE_SCAN_SESSION_ID, scanSessionId)
++        outState.putStringArrayList(STATE_SCAN_PAGE_PATHS, scanPagePaths)
++    }
++
++    private fun showStreamConsentUi() {
++        val cfg = ContinuityCameraProtocol.clampConfig(
++            maxWidth = intent.getIntExtra(EXTRA_WIDTH, 1280),
++            maxHeight = intent.getIntExtra(EXTRA_HEIGHT, 720),
++            fps = intent.getIntExtra(EXTRA_FPS, 30),
++            includeMic = intent.getBooleanExtra(EXTRA_INCLUDE_MIC, true),
++            lens = intent.getStringExtra(EXTRA_LENS),
++        )
++
++        val container = LinearLayout(this).apply {
++            orientation = LinearLayout.VERTICAL
++            gravity = Gravity.CENTER
++            setPadding(48, 48, 48, 48)
++        }
++        val titleView = TextView(this).apply {
++            text = getString(R.string.continuitycamera_consent_dialog_title)
++            textSize = 20f
++            setPadding(0, 0, 0, 24)
++        }
++        val bodyRes = if (cfg.includeMic) {
++            R.string.continuitycamera_consent_dialog_body_with_mic
++        } else {
++            R.string.continuitycamera_consent_dialog_body_video_only
++        }
++        val bodyView = TextView(this).apply {
++            text = getString(bodyRes, deviceName, cfg.lens, cfg.width, cfg.height, cfg.fps)
++            textSize = 15f
++            setPadding(0, 0, 0, 32)
++        }
++        val buttons = LinearLayout(this).apply {
++            orientation = LinearLayout.HORIZONTAL
++            gravity = Gravity.CENTER
++        }
++        val allowBtn = Button(this).apply {
++            text = getString(R.string.continuitycamera_btn_allow)
++        }
++        val denyBtn = Button(this).apply {
++            text = getString(R.string.continuitycamera_btn_deny)
++        }
++        allowBtn.setOnClickListener {
++            if (consentResolved) return@setOnClickListener
++            consentResolved = true
++            allowBtn.isEnabled = false
++            denyBtn.isEnabled = false
++            try {
++                ContextCompat.startForegroundService(
++                    this,
++                    ContinuityCameraService.createStartIntent(this, deviceId, cfg),
++                )
++                // Keep activity resumed briefly so Android 14+ camera/mic FGS promotion completes cleanly.
++                window.decorView.postDelayed({
++                    if (!isFinishing && !isDestroyed) {
++                        finish()
++                    }
++                }, 350L)
++            } catch (e: Exception) {
++                Log.w(TAG, "Stream consent foreground service launch failed: ${e.message}")
++                KdeConnect.getInstance()
++                    .getDevicePlugin(deviceId, ContinuityCameraPlugin::class.java)
++                    ?.onServiceStreamStopped(isError = true, reason = "Failed to start camera foreground service")
++                finish()
++            }
++        }
++        denyBtn.setOnClickListener {
++            if (!consentResolved) {
++                consentResolved = true
++                KdeConnect.getInstance()
++                    .getDevicePlugin(deviceId, ContinuityCameraPlugin::class.java)
++                    ?.onConsentDenied()
++            }
++            finish()
++        }
++        buttons.addView(denyBtn)
++        buttons.addView(allowBtn)
++        container.addView(titleView)
++        container.addView(bodyView)
++        container.addView(buttons)
++        setContentView(container)
++    }
++
++    private fun scanSessionDir(): File {
++        val dir = File(cacheDir, "continuity_scan_$scanSessionId")
++        if (!dir.exists()) {
++            dir.mkdirs()
++        }
++        return dir
++    }
++
++    private fun cleanupScanSessionDir() {
++        if (scanSessionId.isEmpty()) return
++        val dir = File(cacheDir, "continuity_scan_$scanSessionId")
++        if (dir.exists()) {
++            dir.deleteRecursively()
++        }
++    }
++
+     override fun onResume() {
+         super.onResume()
+         if (mode == MODE_STREAM_CONSENT || !::textureView.isInitialized) return
+@@ -403,17 +510,24 @@ class ContinuityCameraCaptureActivity : AppCompatActivity() {
+             finish()
+             return
+         }
+-        if (scanPages.size < 16) {
+-            scanPages.add(jpeg)
+-            addPageBtn?.text = getString(R.string.continuitycamera_btn_add_page, scanPages.size)
+-            sendPdfBtn?.text = getString(R.string.continuitycamera_btn_send_pdf, scanPages.size)
+-            sendPdfBtn?.isEnabled = true
++        if (scanPagePaths.size < 16) {
++            try {
++                val pageFile = File(scanSessionDir(), "page_${scanPagePaths.size}_${System.currentTimeMillis()}.jpg")
++                pageFile.writeBytes(jpeg)
++                scanPagePaths.add(pageFile.absolutePath)
++                addPageBtn?.text = getString(R.string.continuitycamera_btn_add_page, scanPagePaths.size)
++                sendPdfBtn?.text = getString(R.string.continuitycamera_btn_send_pdf, scanPagePaths.size)
++                sendPdfBtn?.isEnabled = true
++            } catch (e: Exception) {
++                Log.w(TAG, "Failed saving scan page: ${e.message}")
++            }
+         }
+     }
+ 
+     private fun finishAndSendPdf() {
+-        if (scanPages.isEmpty()) return
+-        val pagesSnapshot = scanPages.toList()
++        if (scanPagePaths.isEmpty()) return
++        val pageFilesSnapshot = scanPagePaths.map { File(it) }
++        pdfSending = true
+         sendPdfBtn?.isEnabled = false
+         addPageBtn?.isEnabled = false
+         cancelBtn?.isEnabled = false
+@@ -421,8 +535,9 @@ class ContinuityCameraCaptureActivity : AppCompatActivity() {
+         Thread({
+             val doc = PdfDocument()
+             try {
+-                pagesSnapshot.forEachIndexed { idx, jpeg ->
+-                    val bmp = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return@forEachIndexed
++                pageFilesSnapshot.forEachIndexed { idx, file ->
++                    if (!file.isFile) return@forEachIndexed
++                    val bmp = BitmapFactory.decodeFile(file.absolutePath) ?: return@forEachIndexed
+                     try {
+                         val info = PdfDocument.PageInfo.Builder(bmp.width, bmp.height, idx + 1).create()
+                         val page = doc.startPage(info)
+@@ -441,6 +556,7 @@ class ContinuityCameraCaptureActivity : AppCompatActivity() {
+                     ?.deliverCaptureResult(filename, "application/pdf", pdfBytes)
+             } finally {
+                 doc.close()
++                cleanupScanSessionDir()
+                 runOnUiThread {
+                     if (!isFinishing && !isDestroyed) {
+                         finish()
+@@ -502,6 +618,15 @@ class ContinuityCameraCaptureActivity : AppCompatActivity() {
+ 
+     override fun onDestroy() {
+         closing = true
++        if (mode == MODE_STREAM_CONSENT && !consentResolved && !isChangingConfigurations && deviceId.isNotEmpty()) {
++            consentResolved = true
++            KdeConnect.getInstance()
++                .getDevicePlugin(deviceId, ContinuityCameraPlugin::class.java)
++                ?.onConsentDenied()
++        }
++        if (mode == MODE_SCAN && isFinishing && !pdfSending) {
++            cleanupScanSessionDir()
++        }
+         closeCameraSync()
+         val thread = bgThread
+         bgThread = null
+@@ -523,12 +648,16 @@ class ContinuityCameraCaptureActivity : AppCompatActivity() {
+         const val MODE_SCAN = "scan"
+         const val MODE_STREAM_CONSENT = "stream_consent"
+         private const val EXTRA_DEVICE_ID = "deviceId"
++        private const val EXTRA_DEVICE_NAME = "deviceName"
+         private const val EXTRA_MODE = "mode"
+         private const val EXTRA_WIDTH = "width"
+         private const val EXTRA_HEIGHT = "height"
+         private const val EXTRA_FPS = "fps"
+         private const val EXTRA_INCLUDE_MIC = "includeMic"
+         private const val EXTRA_LENS = "lens"
++        private const val STATE_CONSENT_RESOLVED = "consentResolved"
++        private const val STATE_SCAN_SESSION_ID = "scanSessionId"
++        private const val STATE_SCAN_PAGE_PATHS = "scanPagePaths"
+ 
+         fun createIntent(context: Context, deviceId: String, mode: String): Intent =
+             Intent(context, ContinuityCameraCaptureActivity::class.java).apply {
+@@ -540,10 +669,12 @@ class ContinuityCameraCaptureActivity : AppCompatActivity() {
+         fun createStreamConsentIntent(
+             context: Context,
+             deviceId: String,
++            deviceName: String,
+             config: ContinuityCameraProtocol.StreamConfig,
+         ): Intent = Intent(context, ContinuityCameraCaptureActivity::class.java).apply {
+             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+             putExtra(EXTRA_DEVICE_ID, deviceId)
++            putExtra(EXTRA_DEVICE_NAME, deviceName)
+             putExtra(EXTRA_MODE, MODE_STREAM_CONSENT)
+             putExtra(EXTRA_WIDTH, config.width)
+             putExtra(EXTRA_HEIGHT, config.height)
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/continuitycamera/ContinuityCameraPlugin.kt b/src/main/java/org/kde/kdeconnect/plugins/continuitycamera/ContinuityCameraPlugin.kt
+index 7466f0f719043233a8718072154c02b6830f1e2d..9ed03ee2727513f39e2c687a0e712503b84845b2 100644
+--- a/src/main/java/org/kde/kdeconnect/plugins/continuitycamera/ContinuityCameraPlugin.kt
++++ b/src/main/java/org/kde/kdeconnect/plugins/continuitycamera/ContinuityCameraPlugin.kt
+@@ -18,6 +18,7 @@ import androidx.annotation.RequiresApi
+ import androidx.core.app.NotificationCompat
+ import androidx.core.content.ContextCompat
+ import androidx.core.content.getSystemService
++import org.kde.kdeconnect.Device
+ import org.kde.kdeconnect.NetworkPacket
+ import org.kde.kdeconnect.helpers.LifecycleHelper
+ import org.kde.kdeconnect.helpers.NotificationHelper
+@@ -93,6 +94,7 @@ class ContinuityCameraPlugin : Plugin() {
+                     val nextLens = if (activeLens == "front") "back" else "front"
+                     activeLens = nextLens
+                     ContinuityCameraService.switchLensForDevice(device.deviceId, nextLens)
++                    sendStatePacket("streaming", lens = nextLens)
+                 },
+             )
+         }
+@@ -149,14 +151,20 @@ class ContinuityCameraPlugin : Plugin() {
+         when (req) {
+             is ContinuityCameraProtocol.Request.StartStream -> {
+                 if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+-                    sendStatePacket("error")
++                    sendStatePacket("error", reason = "Camera permission not granted on Android device")
+                     return true
+                 }
+                 activeLens = req.config.lens
++                // Always require explicit interactive user consent before activating camera/mic FGS.
+                 if (LifecycleHelper.isInForeground) {
+-                    val startIntent = ContinuityCameraService.createStartIntent(context, device.deviceId, req.config)
++                    val consentIntent = ContinuityCameraCaptureActivity.createStreamConsentIntent(
++                        context,
++                        device.deviceId,
++                        device.name,
++                        req.config,
++                    )
+                     try {
+-                        ContextCompat.startForegroundService(context, startIntent)
++                        context.startActivity(consentIntent)
+                     } catch (_: RuntimeException) {
+                         postStreamConsentNotification(req.config)
+                     }
+@@ -185,8 +193,11 @@ class ContinuityCameraPlugin : Plugin() {
+     }
+ 
+     internal fun onServiceStreamStarted(queue: ContinuityStreamQueue, audioEnabled: Boolean) {
+-        if (!isDeviceInitialized) {
++        if (!isDeviceInitialized || !device.isReachable) {
+             queue.close()
++            if (isDeviceInitialized) {
++                sendStatePacket("error", reason = "Device became unreachable before stream opened")
++            }
+             return
+         }
+         activeQueue = queue
+@@ -194,22 +205,45 @@ class ContinuityCameraPlugin : Plugin() {
+         val openNp = NetworkPacket(ContinuityCameraProtocol.PACKET_TYPE_CONTINUITYCAMERA).apply {
+             set("event", "stream_open")
+             set("audioEnabled", audioEnabled)
++            set("lens", activeLens)
+             payload = NetworkPacket.Payload(queue, -1L)
+         }
+-        device.sendPacket(openNp)
++        device.sendPacket(
++            openNp,
++            object : Device.SendPacketStatusCallback() {
++                override fun onSuccess() = Unit
++
++                override fun onFailure(e: Throwable) {
++                    queue.close()
++                    mainHandler.post {
++                        stopLocalService()
++                    }
++                }
++            },
++        )
+         device.onPluginsChanged()
+     }
+ 
+-    internal fun onServiceStreamStopped(isError: Boolean) {
++    internal fun onServiceStreamStopped(isError: Boolean, reason: String? = null) {
+         activeQueue?.close()
+         activeQueue = null
+-        if (isStreaming) {
+-            isStreaming = false
+-            sendStatePacket(if (isError) "error" else "stopped")
++        val wasStreaming = isStreaming
++        isStreaming = false
++        if (isError) {
++            sendStatePacket("error", reason = reason)
++        } else if (wasStreaming) {
++            sendStatePacket("stopped")
++        }
++        if (wasStreaming && isDeviceInitialized) {
+             device.onPluginsChanged()
+         }
+     }
+ 
++    internal fun onConsentDenied() {
++        if (!isDeviceInitialized) return
++        sendStatePacket("error", reason = "Camera stream denied by user")
++    }
++
+     internal fun deliverCaptureResult(filename: String, mimeType: String, bytes: ByteArray) {
+         if (!isDeviceInitialized) return
+         val packet = ContinuityCameraProtocol.buildCaptureResultPacket(filename, mimeType, bytes) ?: return
+@@ -238,10 +272,10 @@ class ContinuityCameraPlugin : Plugin() {
+         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+         ) {
+-            sendStatePacket("error")
++            sendStatePacket("error", reason = "Notification permission required to request camera consent")
+             return
+         }
+-        val intent = ContinuityCameraCaptureActivity.createStreamConsentIntent(context, device.deviceId, config)
++        val intent = ContinuityCameraCaptureActivity.createStreamConsentIntent(context, device.deviceId, device.name, config)
+         val pending = PendingIntent.getActivity(
+             context,
+             captureNotificationId(),
+@@ -255,16 +289,21 @@ class ContinuityCameraPlugin : Plugin() {
+             .setPriority(NotificationCompat.PRIORITY_HIGH)
+             .setAutoCancel(true)
+             .setContentIntent(pending)
+-            .setFullScreenIntent(pending, true)
+             .build()
+         context.getSystemService<NotificationManager>()?.notify(captureNotificationId(), notification)
+     }
+ 
+-    private fun sendStatePacket(state: String) {
++    private fun sendStatePacket(state: String, reason: String? = null, lens: String? = null) {
+         if (!isDeviceInitialized) return
+         val np = NetworkPacket(ContinuityCameraProtocol.PACKET_TYPE_CONTINUITYCAMERA).apply {
+             set("event", "state")
+             set("state", state)
++            if (!reason.isNullOrBlank()) {
++                set("reason", reason)
++            }
++            if (!lens.isNullOrBlank()) {
++                set("lens", ContinuityCameraProtocol.normalizeLens(lens))
++            }
+         }
+         device.sendPacket(np)
+     }
+@@ -291,7 +330,6 @@ class ContinuityCameraPlugin : Plugin() {
+             .setPriority(NotificationCompat.PRIORITY_HIGH)
+             .setAutoCancel(true)
+             .setContentIntent(pending)
+-            .setFullScreenIntent(pending, true)
+             .build()
+ 
+         context.getSystemService<NotificationManager>()?.notify(captureNotificationId(), notification)
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/continuitycamera/ContinuityCameraService.kt b/src/main/java/org/kde/kdeconnect/plugins/continuitycamera/ContinuityCameraService.kt
+index 8361807b699ab2d0547d0db58140c674e7e0810c..f0d1e31cfb63c736ed64a14622be9882bf20fa3c 100644
+--- a/src/main/java/org/kde/kdeconnect/plugins/continuitycamera/ContinuityCameraService.kt
++++ b/src/main/java/org/kde/kdeconnect/plugins/continuitycamera/ContinuityCameraService.kt
+@@ -87,8 +87,8 @@ class ContinuityCameraService : Service() {
+         val myToken = ++sessionToken
+ 
+         val plugin = KdeConnect.getInstance().getDevicePlugin(deviceId, ContinuityCameraPlugin::class.java)
+-        if (plugin == null) {
+-            promoteFallbackForegroundAndStop(startId)
++        if (plugin == null || !plugin.device.isReachable) {
++            promoteFallbackForegroundAndStop(startId, reason = "Target desktop device is not reachable")
+             return
+         }
+ 
+@@ -105,7 +105,7 @@ class ContinuityCameraService : Service() {
+             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+         } catch (e: Exception) {
+             Log.w(TAG, "Unable to enter foreground for ContinuityCameraService: ${e.message}")
+-            teardownActiveSessionOnly(notifyPlugin = true, isError = true)
++            teardownActiveSessionOnly(notifyPlugin = true, isError = true, reason = "Unable to start camera foreground service")
+             stopSelf(startId)
+             return
+         }
+@@ -123,10 +123,10 @@ class ContinuityCameraService : Service() {
+             context = this,
+             config = config,
+             queue = queue,
+-            onFatalError = {
++            onFatalError = { errorMsg ->
+                 mainHandler.post {
+                     if (sessionToken == myToken) {
+-                        stopSession(notifyPlugin = true, isError = true)
++                        stopSession(notifyPlugin = true, isError = true, reason = errorMsg)
+                     }
+                 }
+             },
+@@ -135,7 +135,7 @@ class ContinuityCameraService : Service() {
+         val outcome = enc.start(enableMic)
+         if (!outcome.started || sessionToken != myToken) {
+             if (sessionToken == myToken) {
+-                stopSession(notifyPlugin = true, isError = true, startId = startId)
++                stopSession(notifyPlugin = true, isError = true, reason = "Camera encoder failed to start", startId = startId)
+             }
+             return
+         }
+@@ -160,7 +160,7 @@ class ContinuityCameraService : Service() {
+             .build()
+     }
+ 
+-    private fun promoteFallbackForegroundAndStop(startId: Int) {
++    private fun promoteFallbackForegroundAndStop(startId: Int, reason: String? = null) {
+         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+             try {
+                 ServiceCompat.startForeground(
+@@ -172,12 +172,12 @@ class ContinuityCameraService : Service() {
+             } catch (_: Exception) {
+             }
+         }
+-        teardownActiveSessionOnly(notifyPlugin = true, isError = true)
++        teardownActiveSessionOnly(notifyPlugin = true, isError = true, reason = reason)
+         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+         stopSelf(startId)
+     }
+ 
+-    private fun teardownActiveSessionOnly(notifyPlugin: Boolean, isError: Boolean) {
++    private fun teardownActiveSessionOnly(notifyPlugin: Boolean, isError: Boolean, reason: String? = null) {
+         stopping.set(true)
+         encoder?.stop()
+         encoder = null
+@@ -192,12 +192,12 @@ class ContinuityCameraService : Service() {
+         if (notifyPlugin && !devId.isNullOrEmpty()) {
+             KdeConnect.getInstance()
+                 .getDevicePlugin(devId, ContinuityCameraPlugin::class.java)
+-                ?.onServiceStreamStopped(isError)
++                ?.onServiceStreamStopped(isError, reason)
+         }
+     }
+ 
+-    private fun stopSession(notifyPlugin: Boolean, isError: Boolean = false, startId: Int? = null) {
+-        teardownActiveSessionOnly(notifyPlugin = notifyPlugin, isError = isError)
++    private fun stopSession(notifyPlugin: Boolean, isError: Boolean = false, reason: String? = null, startId: Int? = null) {
++        teardownActiveSessionOnly(notifyPlugin = notifyPlugin, isError = isError, reason = reason)
+         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+         if (startId != null) {
+             stopSelf(startId)
+diff --git a/src/main/res/values/strings_continuity_camera.xml b/src/main/res/values/strings_continuity_camera.xml
+index 4d7c2ebf5415eaf1ee81e9524b58186ecca345f1..cb604c629723cb2571d4c9e902ace5780b1a5fc1 100644
+--- a/src/main/res/values/strings_continuity_camera.xml
++++ b/src/main/res/values/strings_continuity_camera.xml
+@@ -17,7 +17,12 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
+     <string name="continuitycamera_notif_title">Continuity Camera active</string>
+     <string name="continuitycamera_notif_body">Streaming camera to %s</string>
+     <string name="continuitycamera_stream_consent_title">Camera stream requested by %s</string>
+-    <string name="continuitycamera_stream_consent_body">Tap to allow KDE Connect to start camera streaming</string>
++    <string name="continuitycamera_stream_consent_body">Tap to review and allow camera streaming</string>
++    <string name="continuitycamera_consent_dialog_title">Allow camera streaming?</string>
++    <string name="continuitycamera_consent_dialog_body_with_mic">%1$s wants to stream your %2$s camera (%3$dx%4$d, %5$d fps) and microphone.</string>
++    <string name="continuitycamera_consent_dialog_body_video_only">%1$s wants to stream your %2$s camera (%3$dx%4$d, %5$d fps).</string>
++    <string name="continuitycamera_btn_allow">Allow</string>
++    <string name="continuitycamera_btn_deny">Deny</string>
+     <string name="continuitycamera_capture_title">Continuity Camera Capture</string>
+     <string name="continuitycamera_capture_request_title">Capture requested by %s</string>
+     <string name="continuitycamera_capture_request_body">Tap to capture a photo or scan pages</string>

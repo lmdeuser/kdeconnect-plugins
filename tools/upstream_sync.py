@@ -91,7 +91,7 @@ SCRUBBED_ENV_KEYS = (
     "LD_LIBRARY_PATH",
 )
 
-FORBIDDEN_TREE_TOP_PREFIXES = ("debian/", "obs/", ".state/", ".github/workflows/")
+FORBIDDEN_TREE_TOP_PREFIXES = ("debian/", "obs/", "gentoo/", ".state/", ".github/workflows/")
 
 
 @dataclass(frozen=True)
