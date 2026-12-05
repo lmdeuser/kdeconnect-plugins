@@ -33,36 +33,36 @@ Streams an Android 11+ display over [H.264](https://www.itu.int/rec/T-REC-H.264)
 
 Exposes the paired phone's camera and microphone to Linux desktop apps over Wi-Fi, alongside on-demand photo capture and multi-page document scanning.
 
-- **Userspace PipeWire webcam & mic:** `kdeconnect-continuitycamera-bridge` normalizes H.264 video to `video/x-raw,format=I420,framerate=30/1` with `node.driver=true` so WebRTC PipeWire clients (Telegram Desktop, Chrome, Firefox, Zoom, OBS) enumerate `KDE Connect Camera (<Phone>)` natively, automatically tees `YUY2` into any writable [`v4l2loopback`](https://github.com/v4l2loopback/v4l2loopback) `/dev/videoN` device for legacy V4L2 apps when present (falling back cleanly to userspace PipeWire-only), and buffers 48 kHz 20 ms `MIC` audio through a sample-clock PTS PipeWire jitter queue (`node.latency = 960/48000`).
-- **Camera2 & PDF capture:** Streams [Camera2](https://developer.android.com/media/camera/camera2) video and optional [AudioRecord](https://developer.android.com/reference/android/media/AudioRecord) audio with front/rear lens switching, or builds multi-page scanned PDFs with Android [`PdfDocument`](https://developer.android.com/reference/android/graphics/pdf/PdfDocument).
+- **Userspace PipeWire webcam & mic:** `kdeconnect-continuitycamera-bridge` normalizes H.264 video to `video/x-raw,format=I420,framerate=30/1` with `node.driver=true` and per-device `node.name` (`kdeconnect_continuity_camera_<deviceId>` / `kdeconnect_continuity_mic_<deviceId>`) so WebRTC PipeWire clients (Telegram Desktop, Chrome, Firefox, Zoom, OBS) enumerate `KDE Connect Camera (<Phone>)` natively, and buffers 48 kHz 20 ms `MIC` audio through a sample-clock PTS PipeWire jitter queue (`node.latency = 960/48000`). Legacy [`v4l2loopback`](https://github.com/v4l2loopback/v4l2loopback) mirroring is opt-in (disabled by default via `kdeconnect_continuitycamera_config.qml`), runs in a completely isolated GStreamer pipeline so V4L2 errors never interrupt PipeWire output, and only targets a dedicated `"KDE Connect"` loopback card or an explicit `/dev/videoN` path.
+- **Interactive consent & Camera2/PDF capture:** Remote start requests always show an interactive **Allow / Deny** prompt on Android (no lockscreen bypass or `setFullScreenIntent`) before activating the foreground camera/mic service. Streams [Camera2](https://developer.android.com/media/camera/camera2) video and optional [AudioRecord](https://developer.android.com/reference/android/media/AudioRecord) audio with generation-guarded front/rear lens switching, or persists multi-page scanned JPEGs across rotation to build PDFs with Android [`PdfDocument`](https://developer.android.com/reference/android/graphics/pdf/PdfDocument).
 
 ### Bluetooth Audio Switch (`bt_audio_switch`)
 
-Coordinates [Bluetooth A2DP and HFP](https://www.bluetooth.com/specifications/specs/) headset ownership between Ubuntu and Android for explicitly allowlisted MAC addresses.
+Coordinates [Bluetooth A2DP and HFP](https://www.bluetooth.com/specifications/specs/) headset ownership between Linux desktops (Ubuntu 26.04 and Gentoo Systemd) and Android for explicitly allowlisted MAC addresses.
 
-- **Handoff with hysteresis:** Uses [BlueZ (`org.bluez.Device1`)](https://git.kernel.org/pub/scm/bluetooth/bluez.git/tree/doc/org.bluez.Device.rst) with automatic BlueZ device path resolution across `/org/bluez/hci*` adapters, `DisconnectProfile` + full link `Disconnect()` on release so single-point headsets reconnect to the phone, and PipeWire sink routing on Ubuntu alongside Android Bluetooth profile proxies, guarded by a 3000 ms cooldown against ping-pong reconnects.
-- **Screencast audio arbitration:** Suppresses automatic phone `media` headset claims while Screen Stream audio is active on the PC so sound never plays on both routes at once.
+- **Bidirectional handoff with hysteresis:** Uses asynchronous [BlueZ (`org.bluez.Device1`)](https://git.kernel.org/pub/scm/bluetooth/bluez.git/tree/doc/org.bluez.Device.rst) `ObjectManager` resolution across `/org/bluez/hci*` adapters, `DisconnectProfile` + full link `Disconnect()` on release so single-point headsets reconnect to the phone, and `PulseAudioQt` PipeWire sink/sink-input monitoring (automatically reclaiming Remote-owned allowlisted headsets when non-event desktop media playback starts) alongside Android Bluetooth profile proxies and `AUDIOFOCUS_GAIN` yield, guarded by a monotonic 3000 ms cooldown against ping-pong reconnects. Explicit `release` packets bypass cooldown via `acceptRemoteRelease` / `forceRelease`.
+- **Screencast audio arbitration:** Uses in-process plugin dispatch on desktop and a PID-scoped `<package>_audio_arbiter` flag on Android so automatic phone `media` headset claims are suppressed only while live Screen Stream audio is active in the current process.
 
 ### Image Clipboard (`clipboard_images`)
 
 Adds bidirectional image synchronization over `kdeconnect.clipboard.file`.
 
-- **Android transfer:** Caps received images at 20 MiB, prunes its local cache to 5 recent files, and exposes content URIs safely via [`FileProvider`](https://developer.android.com/reference/androidx/core/content/FileProvider).
-- **Wayland paste integration:** Populates both `QImage` pixels and file URLs in `QMimeData` through [`KSystemClipboard`](https://invent.kde.org/frameworks/kguiaddons/-/blob/master/src/systemclipboard/ksystemclipboard.h) so images paste cleanly into browsers and editors.
+- **Android transfer:** Caps received and sent images at 20 MiB, streams known-length content URIs directly without duplicating large buffers on the heap, respects `EXTRA_IS_SENSITIVE` on clipboard images, prunes its local cache to 5 recent files, and exposes content URIs safely via [`FileProvider`](https://developer.android.com/reference/androidx/core/content/FileProvider).
+- **Wayland paste integration:** Enforces `maxClipboardFileSizeMB` on incoming files, decodes safe raster formats (PNG/JPEG/WebP/GIF/BMP, rejecting SVG and oversized dimensions) via `QImageReader` with EXIF auto-transform, and populates both `QImage` pixels and file URLs in `QMimeData` through [`KSystemClipboard`](https://invent.kde.org/frameworks/kguiaddons/-/blob/master/src/systemclipboard/ksystemclipboard.h).
 
 ### OTP Auto-Copy (`otp_autofill`)
 
-Extracts 4-8 digit two-factor authentication codes from incoming phone notifications and places them on the Ubuntu Wayland clipboard.
+Extracts 4-8 digit two-factor authentication codes from incoming phone notifications and places them on the Linux Wayland clipboard.
 
-- **Noise filter & secret hint:** Supports English and Russian OTP phrasing while rejecting years, currency amounts, and phone numbers; attaches `x-kde-passwordManagerHint=secret` for [Klipper](https://invent.kde.org/plasma/plasma-workspace/-/blob/master/klipper/klipper.cpp) and clears after 60 s if unchanged.
-- **Android 15 SMS fallback:** When [Android 15 sensitive-notification redaction](https://developer.android.com/about/versions/15/behavior-changes-all#sensitive-notifications) hides OTPs from third-party [`NotificationListenerService`](https://developer.android.com/reference/android/service/notification/NotificationListenerService) apps lacking [`RECEIVE_SENSITIVE_NOTIFICATIONS`](https://developer.android.com/reference/android/Manifest.permission#RECEIVE_SENSITIVE_NOTIFICATIONS), `SMSPlugin` pushes fresh incoming inbox deltas (`<= 16` messages, `<= 120 s`) if `READ_SMS` is granted.
+- **Noise filter, KCM toggle & secret hint:** Configurable via `kdeconnect_notifications_config.qml` (`autoCopyAuthCode`, default `true`), supports English and Russian OTP phrasing while rejecting years, currency amounts, and phone numbers, attaches `x-kde-passwordManagerHint=secret` for [Klipper](https://invent.kde.org/plasma/plasma-workspace/-/blob/master/klipper/klipper.cpp), and schedules its 60 s auto-clear timer against application lifetime with a generation guard so device disconnect never leaks the code.
+- **Android 15 SMS fallback:** When [Android 15 sensitive-notification redaction](https://developer.android.com/about/versions/15/behavior-changes-all#sensitive-notifications) hides OTPs from third-party [`NotificationListenerService`](https://developer.android.com/reference/android/service/notification/NotificationListenerService) apps lacking [`RECEIVE_SENSITIVE_NOTIFICATIONS`](https://developer.android.com/reference/android/Manifest.permission#RECEIVE_SENSITIVE_NOTIFICATIONS), `SMSPlugin` initializes its watermark before registering observers, deduplicates same-timestamp arrivals by `(date, uID)`, and pushes fresh incoming inbox deltas (`<= 16` messages, `<= 120 s`) if `READ_SMS` is granted.
 
 ### Remote Biometric Auth (`remote_auth`)
 
 Displays an interactive Android [`BiometricPrompt`](https://developer.android.com/reference/android/hardware/biometrics/BiometricPrompt) confirmation dialog on the phone for desktop D-Bus approval requests.
 
-- **Replay & burst protection:** Uses single-use 256-bit CSPRNG nonces, a 30 s TTL, and a 5 requests/minute cap on its [D-Bus](https://dbus.freedesktop.org/doc/dbus-specification.html) interface (`org.kde.kdeconnect.device.remoteauth`).
-- **Opt-in session unlock:** Optionally unlocks an idle desktop session over [`org.freedesktop.login1`](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.login1.html) when `unlockAllowed` is enabled (`false` by default). System-wide PAM or polkit replacement is out of scope.
+- **Hardware-backed ECDSA P-256 & key pinning:** Android generates a per-device ECDSA P-256 keypair inside `AndroidKeyStore` bound to `BiometricPrompt.CryptoObject` (`AUTH_BIOMETRIC_STRONG | AUTH_DEVICE_CREDENTIAL`, invalidated on biometric enrollment change) and signs `kdeconnect.remoteauth.v2|<challengeId>|<nonce>|<purpose>` using `SHA256withECDSA`. Desktop verifies the DER signature with OpenSSL 3.x (`EVP_DigestVerify*`), pins the device's X.509 SPKI public key on first valid approval (rejecting mismatches with `key_mismatch` until explicitly reset in `kdeconnect_remoteauth_config.qml`), and enforces single-use 256-bit CSPRNG nonces, 30 s TTL, and a 5 failures/minute rate limit on `org.kde.kdeconnect.device.remoteauth`.
+- **Opt-in session unlock:** Optionally unlocks an idle desktop session over [`org.freedesktop.login1`](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.login1.html) when `unlockAllowed` is enabled (`false` by default), emitting `challengeResolved` only after the asynchronous `login1.Unlock()` reply completes. System-wide PAM or polkit replacement is out of scope.
 
 ## Install on Ubuntu 26.04 (x86_64, Wayland)
 
@@ -131,7 +131,7 @@ python3 tools/reproduce_stack.py checkout \
 python3 tools/gentoo_packaging.py --output-dir ../repro/gentoo-overlay
 ```
 
-See [gentoo/README.md](gentoo/README.md) for `repos.conf`, `package.mask`, USE flags (`bluetooth`, `+pulseaudio`, optional `telephony`, `X`), `Manifest` handling (`--distfile` / `--preserve-manifest-from`), and post-install runtime verification using `python3 tools/plugin_registry.py gentoo-checks`.
+See [gentoo/README.md](gentoo/README.md) for `repos.conf`, `package.mask`, USE flags (`bluetooth`, `+digitizer`, optional `telephony`, `X`; PulseAudio/PipeWire is linked unconditionally), `metadata.xml`, `Manifest` handling (`--distfile` / `--preserve-manifest-from`), and post-install runtime verification using `python3 tools/plugin_registry.py gentoo-checks`.
 
 ### Android APK (Android 11-15+)
 
@@ -237,22 +237,27 @@ Canvas interactions inside `ScreenCanvasWidget` (active only while streaming and
 ### Desktop `kdeconnect-app`, Notifications, and Plugin Settings
 
 - **Device Page Actions (`app/qml/DevicePage.qml`):**
-  - **`View device screen` / `Stop screen stream`**: Starts or stops `screenstream` over D-Bus and surfaces any immediate startup error banner.
+  - **`View device screen` / `Stop screen stream`**: Starts or stops `screenstream` over D-Bus and surfaces startup or async error notifications reactively.
   - **`Wake device screen`**: Wakes the paired Android display and forces encoder recovery.
   - **`Use phone as webcam` / `Stop phone webcam`**: Starts or stops `continuity_camera` PipeWire streaming (`KDE Connect Camera (<Phone>)` / `KDE Connect Mic (<Phone>)`).
   - **`Switch webcam to front camera` / `Switch webcam to rear camera`** (visible while webcam active): Switches active phone lens live via `ContinuityCameraPlugin::toggleLens()`.
   - **`Take photo with phone`**: Triggers Android capture UI (`MODE_PHOTO`) to shoot and transfer a still JPEG.
   - **`Scan document with phone`**: Triggers multi-page Android document scanner (`MODE_SCAN`) returning a consolidated PDF via `SharePlugin`.
-- **Plasma Tray Applet (Plasmoid, `org.kde.kdeconnect`):**
+  - **`Claim headset audio` / `Release headset audio`** (`bt_audio_switch`, visible when `allowedHeadsetMacs` is non-empty): Claims or releases allowlisted Bluetooth headsets manually.
+  - **`Request biometric confirmation`** (`remote_auth`): Sends a signed biometric confirmation challenge to the paired phone and reports the verified outcome.
+- **Non-Plasma System Tray Indicator (`kdeconnect-indicator`, Tier 2 Ubuntu GNOME Wayland):**
+  - Exposes **`View device screen` / `Stop screen stream`**, **`Wake device screen`**, **`Use phone as webcam` / `Stop phone webcam`**, **`Switch webcam to front/rear camera`**, **`Take photo with phone`**, **`Scan document with phone`**, and **`Claim headset audio` / `Release headset audio`** (when allowlisted MACs exist).
+- **Plasma Tray Applet (Plasmoid, `org.kde.kdeconnect`, Tier 1 Plasma 6 Wayland):**
   - **Device header quick toggle (`ScreenStream.qml`):** Icon button alongside battery/signal indicators toggles **`View device screen`** / **`Stop screen stream`**.
   - **Overflow menu (`DeviceDelegate.qml`):** Exposes **`View device screen` / `Stop screen stream`**, **`Wake device screen`** (`screenstream`), **`Use phone as webcam` / `Stop phone webcam`**, **`Switch webcam to front camera` / `Switch webcam to rear camera`** (when webcam active), **`Take photo with phone`**, **`Scan document with phone`** (`continuity_camera`), plus **`Claim headset audio`** and **`Release headset audio`** (`bt_audio_switch`, shown when `allowedHeadsetMacs` is non-empty).
 - **Plasma Notification Action:**
   - **`Open on Phone Screen`** (shown on synced Android notifications with `hasContentIntent == true`): Triggers the phone's `contentIntent` and either wakes an active `screenstream` session or launches the viewer.
-- **Screen Stream Plugin Settings (`kdeconnect_screenstream_config.qml`):**
-  - **`Auto-start screen streaming when this device connects`** (`autoStart`, default `false`): Auto-starts streaming on connect (clears `explicitStop` when enabled).
-  - **`Stream playback audio when supported`** (`requestAudio`, default `true`): Requests playback audio capture alongside video.
-  - **`Automatically switch audio from Bluetooth to screencast`** (`autoRouteAudio`, default `true`): Keeps phone A2DP silent on PC via `bluez_input` mute during `Audio: Screencast` and restores unmuted Bluetooth on stop/call.
-  - **`Maximum frame rate (FPS)`** (`maxFps`, range `5..60`, default `60`) & **`Maximum video bitrate (kbps)`** (`maxBitrateKbps`, range `500..20000`, step `500`, default `8000`).
+- **Desktop KCM Plugin Settings (`kdeconnect-settings` and `kdeconnect-app` -> Plugin Settings):**
+  - **Screen Stream (`kdeconnect_screenstream_config.qml`):** `autoStart` (`false`), `requestAudio` (`true`), `autoRouteAudio` (`true`), `maxFps` (`5..60`, default `60`), `maxBitrateKbps` (`500..20000`, default `8000`).
+  - **Continuity Camera (`kdeconnect_continuitycamera_config.qml`):** `defaultWidth`/`defaultHeight`/`defaultFps`, `defaultIncludeMic` (`true`), `captureDownloadDir`, opt-in `enableV4l2Loopback` (`false`), and optional `v4l2DevicePath`.
+  - **Bluetooth Audio Handoff (`kdeconnect_btaudioswitch_config.qml`):** `autoSwitch` (`true`), comma-separated `allowedHeadsetMacs`, and preferred BlueZ `adapterPath` (`/org/bluez/hci0`).
+  - **Remote Biometric Auth (`kdeconnect_remoteauth_config.qml`):** `unlockAllowed` (`false`), pinned device ECDSA P-256 key fingerprint display, and **Reset pinned device key** button.
+  - **Notifications / OTP Auto-Copy (`kdeconnect_notifications_config.qml`):** `autoCopyAuthCode` (`true`).
 
 ### Android `Debug KDE Connect` Buttons, Activities, and Settings
 

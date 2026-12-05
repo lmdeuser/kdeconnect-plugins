@@ -486,6 +486,62 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(obs_controller._cmd_cycle(wait_sec=0), 0)
                 stack_mock.assert_not_called()
 
+    def test_obs_settlement_requires_matching_built_srcmd5_and_debian_control_hardens_deps(self) -> None:
+        old_md5 = "1" * 32
+        new_md5 = "2" * 32
+        self.assertEqual(
+            obs_controller._parse_obs_build_srcmd5(f'<buildhistory><entry srcmd5="{new_md5}"/></buildhistory>'),
+            new_md5,
+        )
+        self.assertEqual(
+            obs_controller._parse_obs_build_srcmd5(f"<buildinfo><verifymd5>{new_md5}</verifymd5></buildinfo>"),
+            new_md5,
+        )
+
+        settled_row = {"repository": "xUbuntu_26.04", "arch": "x86_64", "package": "kdeconnect", "code": "succeeded", "repo_code": "published", "dirty": False}
+        with (
+            mock.patch.object(obs_controller, "_lookup_package_state", return_value=settled_row),
+            mock.patch.object(obs_controller, "_lookup_built_srcmd5", return_value=old_md5),
+        ):
+            ok, _ = obs_controller._wait_for_staging_settlement(
+                "staging", "kdeconnect", "xUbuntu_26.04", "x86_64", wait_sec=0, expected_srcmd5=new_md5
+            )
+            self.assertFalse(ok)
+
+        with (
+            mock.patch.object(obs_controller, "_lookup_package_state", return_value=settled_row),
+            mock.patch.object(obs_controller, "_lookup_built_srcmd5", return_value=new_md5),
+        ):
+            ok, _ = obs_controller._wait_for_staging_settlement(
+                "staging", "kdeconnect", "xUbuntu_26.04", "x86_64", wait_sec=0, expected_srcmd5=new_md5
+            )
+            self.assertTrue(ok)
+
+        building_row = {"repository": "xUbuntu_26.04", "arch": "x86_64", "package": "kdeconnect", "code": "building", "repo_code": "building", "dirty": False}
+        failed_row = {"repository": "xUbuntu_26.04", "arch": "x86_64", "package": "kdeconnect", "code": "failed", "repo_code": "unpublished", "dirty": False}
+        with (
+            mock.patch.object(obs_controller, "_lookup_package_state", side_effect=[building_row, failed_row]),
+            mock.patch.object(obs_controller, "_lookup_built_srcmd5", return_value=old_md5),
+            mock.patch.object(obs_controller.time, "sleep"),
+        ):
+            ok, row = obs_controller._wait_for_staging_settlement(
+                "staging", "kdeconnect", "xUbuntu_26.04", "x86_64", wait_sec=30, expected_srcmd5=new_md5
+            )
+            self.assertTrue(ok)
+            self.assertEqual(row["code"], "failed")
+
+        control = (ROOT / "obs" / "kdeconnect" / "debian" / "control").read_text(encoding="utf-8")
+        self.assertNotIn("libqca-qt6", control)
+        pkg_section = control.split("Package: kdeconnect\n", 1)[1].split("Package: kdeconnect-libs\n", 1)[0]
+        depends_block = pkg_section.split("Depends:", 1)[1].split("Recommends:", 1)[0]
+        for dep in ("gstreamer1.0-libav", "gstreamer1.0-pipewire", "gstreamer1.0-plugins-bad", "gstreamer1.0-plugins-base", "gstreamer1.0-plugins-good"):
+            self.assertIn(dep, depends_block)
+        self.assertIn("bluez", pkg_section.split("Recommends:", 1)[1])
+
+        verify_script = (ROOT / "tools" / "verify-deb.sh").read_text(encoding="utf-8")
+        self.assertIn("dpkg-deb -f", verify_script)
+        self.assertEqual(verify_script.count("dpkg -P kdeconnect"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dmitriy Volkov <dennshield@duck.com>
+Date: Sat, 5 Dec 2026 14:02:00 +0500
+Subject: [PATCH 2/2] clipboard_images: bound incoming file payload size and
+ decode safe raster images with QImageReader
+
+
+diff --git a/plugins/clipboard/clipboardlistener.cpp b/plugins/clipboard/clipboardlistener.cpp
+index 62c9f1db1fd57f963b2c53d78a3d45c25a211036..47f18be5f3761ee2196aadde8bf6aca2e416b194 100644
+--- a/plugins/clipboard/clipboardlistener.cpp
++++ b/plugins/clipboard/clipboardlistener.cpp
+@@ -11,7 +11,9 @@
+ #include <KSystemClipboard>
+ 
+ #include <QDateTime>
++#include <QFileInfo>
+ #include <QImage>
++#include <QImageReader>
+ #include <QMimeData>
+ #include <QPixmap>
+ #include <QStringLiteral>
+@@ -139,9 +141,27 @@ void ClipboardListener::setFile(const KJob *job)
+ 
+         auto mime = new QMimeData;
+         if (url.isLocalFile()) {
+-            const QImage img(url.toLocalFile());
+-            if (!img.isNull()) {
+-                mime->setImageData(img);
++            const QString localPath = url.toLocalFile();
++            const QFileInfo fi(localPath);
++            if (fi.isFile() && fi.size() > 0 && fi.size() <= 50LL * 1024LL * 1024LL) {
++                QImageReader reader(localPath);
++                const QByteArray fmt = reader.format().toLower();
++                const bool allowedRaster = (fmt == QByteArrayLiteral("png") || fmt == QByteArrayLiteral("jpeg")
++                                            || fmt == QByteArrayLiteral("jpg") || fmt == QByteArrayLiteral("webp")
++                                            || fmt == QByteArrayLiteral("gif") || fmt == QByteArrayLiteral("bmp"));
++                if (allowedRaster) {
++                    reader.setAutoTransform(true);
++                    const QSize sz = reader.size();
++                    const bool withinDims = !sz.isValid()
++                        || (sz.width() > 0 && sz.height() > 0 && sz.width() <= 8192 && sz.height() <= 8192
++                            && static_cast<qint64>(sz.width()) * static_cast<qint64>(sz.height()) <= 33554432LL);
++                    if (withinDims) {
++                        const QImage img = reader.read();
++                        if (!img.isNull()) {
++                            mime->setImageData(img);
++                        }
++                    }
++                }
+             }
+         }
+         mime->setUrls({url});
+diff --git a/plugins/clipboard/clipboardplugin.cpp b/plugins/clipboard/clipboardplugin.cpp
+index e725c44df6b0db220d25f3c7e62e0caf77272e01..01a7fcb60a1f2fd41e8761a0d6ff089880ad2990 100644
+--- a/plugins/clipboard/clipboardplugin.cpp
++++ b/plugins/clipboard/clipboardplugin.cpp
+@@ -163,6 +163,11 @@ void ClipboardPlugin::receivePacket(const NetworkPacket &np)
+ {
+     if (np.type() == PACKET_TYPE_CLIPBOARD_FILE) {
+         if (np.hasPayload() && np.has(QStringLiteral("filename"))) {
++            const qint64 configSize = static_cast<qint64>(config()->getInt(QStringLiteral("maxClipboardFileSizeMB"), 50)) * static_cast<qint64>(ONE_MB);
++            if (np.payloadSize() <= 0 || np.payloadSize() > configSize) {
++                qCWarning(KDECONNECT_PLUGIN_CLIPBOARD) << "Ignoring incoming clipboard file with invalid or oversized payload:" << np.payloadSize();
++                return;
++            }
+             QTemporaryDir tmpDir;
+             tmpDir.setAutoRemove(false);
+ 

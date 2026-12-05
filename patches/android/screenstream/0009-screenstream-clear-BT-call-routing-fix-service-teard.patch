@@ -1,0 +1,398 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dmitriy Volkov <dennshield@duck.com>
+Date: Sat, 5 Dec 2026 13:50:23 +0500
+Subject: [PATCH 9/9] screenstream: clear BT call routing, fix service
+ teardown, PID-scoped arbiter, and consent timeout
+
+
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/screenstream/AudioPlaybackCapturer.kt b/src/main/java/org/kde/kdeconnect/plugins/screenstream/AudioPlaybackCapturer.kt
+index b6c1f5c55f78b0fe273e539a455d6051b2b1c252..272eb4597596456bc3017c10b2a242fd445a9c69 100644
+--- a/src/main/java/org/kde/kdeconnect/plugins/screenstream/AudioPlaybackCapturer.kt
++++ b/src/main/java/org/kde/kdeconnect/plugins/screenstream/AudioPlaybackCapturer.kt
+@@ -44,6 +44,7 @@ class AudioPlaybackCapturer(
+         val codec: String,
+     )
+ 
++    private val recorderLock = Any()
+     private var audioRecord: AudioRecord? = null
+     private var workerThread: Thread? = null
+     private val running = AtomicBoolean(false)
+@@ -131,16 +132,22 @@ class AudioPlaybackCapturer(
+ 
+     fun stop() {
+         running.set(false)
+-        val recorder = audioRecord
+-        audioRecord = null
++        val recorder = synchronized(recorderLock) {
++            val rec = audioRecord
++            audioRecord = null
++            rec
++        }
+         if (recorder != null) {
+             try {
+                 recorder.stop()
+             } catch (_: IllegalStateException) {
+             }
+         }
+-        val thread = workerThread
+-        workerThread = null
++        val thread = synchronized(recorderLock) {
++            val t = workerThread
++            workerThread = null
++            t
++        }
+         if (thread != null && thread !== Thread.currentThread()) {
+             try {
+                 thread.join(1000)
+@@ -148,7 +155,10 @@ class AudioPlaybackCapturer(
+                 Thread.currentThread().interrupt()
+             }
+         }
+-        recorder?.release()
++        try {
++            recorder?.release()
++        } catch (_: RuntimeException) {
++        }
+     }
+ 
+     private fun readLoop(recorder: AudioRecord, chunkSamples: Int) {
+@@ -183,6 +193,11 @@ class AudioPlaybackCapturer(
+                 Log.w(TAG, "Audio read loop aborted", e)
+                 onAudioStatusChanged(false, "Playback audio interrupted")
+             }
++        } finally {
++            try {
++                recorder.stop()
++            } catch (_: IllegalStateException) {
++            }
+         }
+     }
+ 
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/screenstream/ScreenStreamPlugin.kt b/src/main/java/org/kde/kdeconnect/plugins/screenstream/ScreenStreamPlugin.kt
+index 93fa6808198d75e376c865f8c8913c7aba152372..dffddbc6ca78c249e8b8bad63a360137102766cc 100644
+--- a/src/main/java/org/kde/kdeconnect/plugins/screenstream/ScreenStreamPlugin.kt
++++ b/src/main/java/org/kde/kdeconnect/plugins/screenstream/ScreenStreamPlugin.kt
+@@ -21,6 +21,7 @@ import android.view.WindowManager
+ import android.view.accessibility.AccessibilityManager
+ import androidx.annotation.RequiresApi
+ import androidx.core.app.NotificationCompat
++import androidx.core.app.NotificationManagerCompat
+ import androidx.core.content.edit
+ import androidx.core.content.getSystemService
+ import org.kde.kdeconnect.Device
+@@ -44,6 +45,7 @@ class ScreenStreamPlugin : Plugin() {
+     private val sessionTracker = ScreenStreamSessionTracker()
+     private val reconnectRunnable = Runnable { attemptScheduledReconnect() }
+     private val releaseWakePulseRunnable = Runnable { releaseWakePulseLock() }
++    private val consentTimeoutRunnable = Runnable { onConsentTimeout() }
+ 
+     private var wakePulseLock: PowerManager.WakeLock? = null
+ 
+@@ -157,6 +159,7 @@ class ScreenStreamPlugin : Plugin() {
+     }
+ 
+     override fun onCreate() {
++        ScreenStreamService.resetStaleArbiterIfIdle(context)
+         syncPreferencesIntoTracker()
+         refreshDefaultDisplayInfo()
+         registerAccessibilityListener()
+@@ -338,8 +341,10 @@ class ScreenStreamPlugin : Plugin() {
+         uiActivity: Activity?,
+         isReconnectAttempt: Boolean = false,
+     ) {
+-        val canPostNotifications = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+-            isPermissionGranted(Manifest.permission.POST_NOTIFICATIONS)
++        val notificationsEnabled = NotificationManagerCompat.from(context).areNotificationsEnabled()
++        val canPostNotifications = notificationsEnabled &&
++            (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
++                isPermissionGranted(Manifest.permission.POST_NOTIFICATIONS))
+         val isForegroundLaunch = (uiActivity != null) || LifecycleHelper.isInForeground
+ 
+         var failFastReason: String? = null
+@@ -377,6 +382,7 @@ class ScreenStreamPlugin : Plugin() {
+         refreshDefaultDisplayInfo()
+         sendStatePacket()
+         device.onPluginsChanged()
++        scheduleConsentTimeout()
+ 
+         val consentIntent = ScreenStreamPermissionActivity.createIntent(
+             context = uiActivity ?: context,
+@@ -426,9 +432,33 @@ class ScreenStreamPlugin : Plugin() {
+     }
+ 
+     private fun cancelPendingConsentNotification() {
++        mainHandler.removeCallbacks(consentTimeoutRunnable)
+         context.getSystemService<NotificationManager>()?.cancel(CONSENT_NOTIFICATION_ID)
+     }
+ 
++    private fun scheduleConsentTimeout() {
++        mainHandler.removeCallbacks(consentTimeoutRunnable)
++        mainHandler.postDelayed(consentTimeoutRunnable, CONSENT_TIMEOUT_MS)
++    }
++
++    private fun onConsentTimeout() {
++        if (!isDeviceInitialized) return
++        val wasAwaitingConsent = synchronized(stateLock) {
++            sessionTracker.state == ScreenStreamProtocol.SessionState.AWAITING_CONSENT
++        }
++        if (!wasAwaitingConsent) {
++            return
++        }
++        cancelPendingConsentNotification()
++        synchronized(stateLock) {
++            sessionTracker.onExplicitStop("consent_timeout")
++            audioReason = ""
++            activeAudioCodec = ScreenStreamProtocol.AUDIO_CODEC_NONE
++        }
++        sendStoppedPacketAndClose(explicitStop = false, reason = "consent_timeout", packet = null, queue = null)
++        device.onPluginsChanged()
++    }
++
+     internal fun onConsentUiOpened() {
+         cancelPendingConsentNotification()
+     }
+@@ -457,8 +487,12 @@ class ScreenStreamPlugin : Plugin() {
+         audioReason: String,
+         audioCodec: String,
+     ) {
+-        if (!isDeviceInitialized) {
++        if (!isDeviceInitialized || !device.isReachable) {
+             muxerQueue.close()
++            if (isDeviceInitialized) {
++                ScreenStreamService.stopCaptureForDevice(context, device.deviceId)
++                onServiceError("Target desktop device is not reachable")
++            }
+             return
+         }
+         cancelScheduledReconnect()
+@@ -497,7 +531,21 @@ class ScreenStreamPlugin : Plugin() {
+         synchronized(stateLock) {
+             activeStreamPacket = streamNp
+         }
+-        device.sendPacket(streamNp)
++        device.sendPacket(
++            streamNp,
++            object : Device.SendPacketStatusCallback() {
++                override fun onSuccess() = Unit
++
++                override fun onFailure(e: Throwable) {
++                    muxerQueue.close()
++                    mainHandler.post {
++                        if (isDeviceInitialized && activeMuxerQueue === muxerQueue) {
++                            stopFromRemote(explicitStop = false)
++                        }
++                    }
++                }
++            },
++        )
+         device.onPluginsChanged()
+     }
+ 
+@@ -939,6 +987,7 @@ class ScreenStreamPlugin : Plugin() {
+     companion object {
+         private const val PREF_EXPLICIT_STOP = "screenstream_explicit_stop"
+         private const val CONSENT_NOTIFICATION_ID = 47292
++        private const val CONSENT_TIMEOUT_MS = 60_000L
+         private const val WAKE_PULSE_TIMEOUT_MS = 3000L
+         private const val WAKE_PULSE_RELEASE_DELAY_MS = 1500L
+     }
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/screenstream/ScreenStreamService.kt b/src/main/java/org/kde/kdeconnect/plugins/screenstream/ScreenStreamService.kt
+index 7669b9ac351c0dcc364317b275142994dfc79829..c410e00175be4cec926b8865e3ac817374f720e9 100644
+--- a/src/main/java/org/kde/kdeconnect/plugins/screenstream/ScreenStreamService.kt
++++ b/src/main/java/org/kde/kdeconnect/plugins/screenstream/ScreenStreamService.kt
+@@ -30,6 +30,7 @@ import android.os.Handler
+ import android.os.IBinder
+ import android.os.Looper
+ import android.os.PowerManager
++import android.os.Process
+ import android.util.Log
+ import android.view.Display
+ import android.view.WindowManager
+@@ -78,6 +79,8 @@ class ScreenStreamService : Service() {
+     private var activeProjectionCallback: MediaProjection.Callback? = null
+     private var audioDeviceCallbackRegistered: Boolean = false
+     private var callObserversRegistered: Boolean = false
++    private var routedCallToBluetooth: Boolean = false
++    private var pausedAudioForVoiceCall: Boolean = false
+     private var audioPlaybackCallback: AudioManager.AudioPlaybackCallback? = null
+     private var modeChangedListener: Any? = null
+ 
+@@ -246,11 +249,19 @@ class ScreenStreamService : Service() {
+                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
+                 )
+ 
++                val previousDeviceId = activeDeviceId
++                val previousQueue = muxerQueue
+                 teardownResources()
++                if (!previousDeviceId.isNullOrEmpty() && previousDeviceId != deviceId) {
++                    KdeConnect.getInstance()
++                        .getDevicePlugin(previousDeviceId, ScreenStreamPlugin::class.java)
++                        ?.onServiceStopped(reason = "displaced_by_other_device", explicitStop = false, queue = previousQueue)
++                }
+                 val sessionGen = ++sessionGeneration
+                 encoderGeneration += 1L
+                 stopping.set(false)
+                 protectedContentActive.set(false)
++                pausedAudioForVoiceCall = false
+                 lastPtsUs.set(System.nanoTime() / 1000L)
+                 activeDeviceId = deviceId
+                 startParams = params
+@@ -281,9 +292,9 @@ class ScreenStreamService : Service() {
+         }
+ 
+         val plugin = KdeConnect.getInstance().getDevicePlugin(deviceId, ScreenStreamPlugin::class.java)
+-        if (plugin == null) {
++        if (plugin == null || !plugin.device.isReachable) {
+             projection.stop()
+-            stopSelf()
++            failStart(deviceId, "Target desktop device is not reachable")
+             return
+         }
+ 
+@@ -674,6 +685,8 @@ class ScreenStreamService : Service() {
+             audioManager?.unregisterAudioDeviceCallback(audioDeviceCallback)
+         }
+         unregisterCallAudioObservers()
++        clearCallBluetoothRouting()
++        pausedAudioForVoiceCall = false
+         activeAudioCodec = ScreenStreamProtocol.AUDIO_CODEC_NONE
+         setArbiterScreencastAudioActive(false)
+ 
+@@ -765,11 +778,26 @@ class ScreenStreamService : Service() {
+     }
+ 
+     override fun onDestroy() {
+-        stopping.set(true)
++        val notifyDestroy = stopping.compareAndSet(false, true)
++        val deviceId = activeDeviceId
++        val queue = muxerQueue
++        clearCallBluetoothRouting()
+         setArbiterScreencastAudioActive(false)
+         mainHandler.removeCallbacks(wakeRecoveryRunnable)
+         releaseKeepAwakeLock()
+-        teardownResources()
++        if (notifyDestroy && !deviceId.isNullOrEmpty()) {
++            teardownCaptureHardwareOnly()
++            KdeConnect.getInstance()
++                .getDevicePlugin(deviceId, ScreenStreamPlugin::class.java)
++                ?.onServiceStopped(reason = "service_destroyed", explicitStop = false, queue = queue)
++            if (muxerQueue === queue) {
++                muxerQueue = null
++            }
++            queue?.close()
++        } else {
++            teardownResources()
++        }
++        activeDeviceId = null
+         super.onDestroy()
+     }
+ 
+@@ -856,14 +884,30 @@ class ScreenStreamService : Service() {
+                     info.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+             } ?: return
+             if (am.communicationDevice?.id != btComm.id) {
+-                am.setCommunicationDevice(btComm)
+-                Log.i(TAG, "Routed active voice call to Bluetooth communication device")
++                if (am.setCommunicationDevice(btComm)) {
++                    routedCallToBluetooth = true
++                    Log.i(TAG, "Routed active voice call to Bluetooth communication device")
++                }
+             }
+         } catch (e: RuntimeException) {
+             Log.w(TAG, "Unable to route call to Bluetooth communication device: ${e.message}")
+         }
+     }
+ 
++    private fun clearCallBluetoothRouting() {
++        if (!routedCallToBluetooth) {
++            return
++        }
++        routedCallToBluetooth = false
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++            try {
++                audioManager?.clearCommunicationDevice()
++            } catch (e: RuntimeException) {
++                Log.w(TAG, "Unable to clear Bluetooth communication device: ${e.message}")
++            }
++        }
++    }
++
+     private fun handleCallStateChanged() {
+         if (stopping.get() || mediaProjection == null) {
+             return
+@@ -871,6 +915,7 @@ class ScreenStreamService : Service() {
+         if (isVoiceCallActive()) {
+             routeCallToBluetoothIfAvailable()
+             if (audioCapturer != null) {
++                pausedAudioForVoiceCall = true
+                 Log.i(TAG, "Voice/VoIP call active; pausing screencast audio capture")
+                 applyAudioEnabledState(
+                     enabled = false,
+@@ -878,14 +923,18 @@ class ScreenStreamService : Service() {
+                     forceOverrideBluetooth = forceOverrideBluetoothForSession,
+                 )
+             }
+-        } else if (audioRequestedByUser && audioCapturer == null) {
+-            if (forceOverrideBluetoothForSession || !hasConnectedBluetoothAudioOutput()) {
+-                Log.i(TAG, "Voice/VoIP call ended; resuming screencast audio capture")
+-                applyAudioEnabledState(
+-                    enabled = true,
+-                    reasonWhenDisabled = "",
+-                    forceOverrideBluetooth = forceOverrideBluetoothForSession,
+-                )
++        } else {
++            clearCallBluetoothRouting()
++            if (pausedAudioForVoiceCall && audioRequestedByUser && audioCapturer == null) {
++                pausedAudioForVoiceCall = false
++                if (forceOverrideBluetoothForSession || !hasConnectedBluetoothAudioOutput()) {
++                    Log.i(TAG, "Voice/VoIP call ended; resuming screencast audio capture")
++                    applyAudioEnabledState(
++                        enabled = true,
++                        reasonWhenDisabled = "",
++                        forceOverrideBluetooth = forceOverrideBluetoothForSession,
++                    )
++                }
+             }
+         }
+     }
+@@ -893,6 +942,7 @@ class ScreenStreamService : Service() {
+     private fun setArbiterScreencastAudioActive(active: Boolean) {
+         getSharedPreferences("${packageName}_audio_arbiter", Context.MODE_PRIVATE).edit {
+             putBoolean("screenstream_audio_active", active)
++            putInt("screenstream_audio_pid", if (active) Process.myPid() else 0)
+         }
+     }
+ 
+@@ -978,6 +1028,7 @@ class ScreenStreamService : Service() {
+                     if (!avail && audioCapturer === capturer) {
+                         audioCapturer = null
+                         activeAudioCodec = ScreenStreamProtocol.AUDIO_CODEC_NONE
++                        capturer.stop()
+                     }
+                     setArbiterScreencastAudioActive(avail)
+                     KdeConnect.getInstance()
+@@ -1019,7 +1070,7 @@ class ScreenStreamService : Service() {
+ 
+         private const val AUDIO_REASON_BLUETOOTH_ROUTED = "bluetooth_routed"
+         private const val AUDIO_REASON_CALL_ACTIVE = "call_active"
+-        private const val AUDIO_REASON_DISABLED = "Audio disabled by viewer request"
++        private const val AUDIO_REASON_DISABLED = "disabled_by_user"
+ 
+         private const val EXTRA_DEVICE_ID = "device_id"
+         private const val EXTRA_RESULT_CODE = "result_code"
+@@ -1035,6 +1086,15 @@ class ScreenStreamService : Service() {
+         @Volatile
+         private var currentInstance: ScreenStreamService? = null
+ 
++        fun resetStaleArbiterIfIdle(context: Context) {
++            if (currentInstance == null) {
++                context.getSharedPreferences("${context.packageName}_audio_arbiter", Context.MODE_PRIVATE).edit {
++                    putBoolean("screenstream_audio_active", false)
++                    putInt("screenstream_audio_pid", 0)
++                }
++            }
++        }
++
+         fun createStartIntent(
+             context: Context,
+             deviceId: String,

@@ -1,9 +1,9 @@
 <!-- SPDX-FileCopyrightText: 2026 Dmitriy Volkov <dennshield@duck.com> -->
 <!-- SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL -->
 
-# Gentoo Linux (Portage EAPI 8) Packaging Guide
+# Gentoo Linux (Systemd, Portage EAPI 8) Packaging Guide
 
-This directory provides the Portage repository metadata and profile layout for the `kdeconnect-continuity` overlay targeting Gentoo Linux (systemd or OpenRC, KDE Plasma 6, Wayland-first).
+This directory provides the Portage repository metadata and profile layout for the `kdeconnect-continuity` overlay targeting Gentoo Linux with `systemd` (`amd64`, `~arm64`), KDE Plasma 6 (Tier 1 Wayland).
 
 ## Generate the complete overlay from `stack.lock.json`
 
@@ -42,6 +42,7 @@ If you already have the pinned upstream tarball `kdeconnect-kde-<base_sha>.tar.b
   profiles/repo_name
   profiles/package.mask/gentoo-kdeconnect
   kde-misc/kdeconnect/
+    metadata.xml
     kdeconnect-27.03.70_p1.ebuild
     files/patches/<plugin_id>/<NNN>-*.patch
     Manifest                  # when --distfile or matching --preserve-manifest-from is supplied
@@ -66,17 +67,22 @@ If you already have the pinned upstream tarball `kdeconnect-kde-<base_sha>.tar.b
 
 3. Configure USE flags in `/etc/portage/package.use/kdeconnect`:
 
-   - `pulseaudio` is enabled by default (`+pulseaudio` and `REQUIRED_USE="pulseaudio"` because `bt_audio_switch` links `KF6::PulseAudioQt`).
-   - Enable `bluetooth` for `bt_audio_switch` and Screen Stream BlueZ A2DP/HFP arbitration.
-   - Optionally enable `telephony` (`kde-frameworks/modemmanager-qt`) or `X` (`x11-libs/libfakekey` / `shareinputdevices`).
+   - PulseAudio/PipeWire integration (`media-libs/pulseaudio-qt`, `media-libs/libpulse`, `media-plugins/gst-plugins-pulse:1.0`, `-DWITH_PULSEAUDIO=ON`) is built unconditionally because `bt_audio_switch` and `screenstream` depend on it.
+   - `IUSE="bluetooth +digitizer telephony X"`:
+     - Enable `bluetooth` for `bt_audio_switch` and Screen Stream BlueZ A2DP/HFP arbitration (pulls `net-wireless/bluez` and `media-video/pipewire[bluetooth]`).
+     - `+digitizer` (enabled by default) installs `dev-libs/libevdev` and udev rules (`udev_reload` in `pkg_postinst`/`pkg_postrm`).
+     - Optionally enable `telephony` (`kde-frameworks/modemmanager-qt`) or `X` (`x11-libs/libfakekey` / `shareinputdevices`).
 
    ```text
-   kde-misc/kdeconnect bluetooth pulseaudio
+   kde-misc/kdeconnect bluetooth
    ```
 
-4. Install and verify runtime plugins, binaries, QML modules, and GStreamer elements:
+4. Validate the overlay, install, and verify runtime plugins, binaries, QML modules, GStreamer elements, and `systemd` user session logs:
 
    ```bash
+   pkgcheck scan --repo kdeconnect-continuity   # when dev-util/pkgcheck is installed
    sudo emerge -av kde-misc/kdeconnect
    bash -euo pipefail -c "$(python3 tools/plugin_registry.py gentoo-checks)"
+   journalctl --user -u app-org.kde.kdeconnect.daemon* -n 50 --no-pager
+   systemd-cgls --user-unit
    ```

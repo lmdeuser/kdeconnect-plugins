@@ -251,10 +251,13 @@ class KdeComplianceTests(unittest.TestCase):
                 "// size: 10 " + "\u00d7" + " 20" + "\u2026" + "\n",
                 encoding="utf-8",
             )
-            for forbidden in ("debian/control", "obs/package.xml", ".agents/AGENTS.md", "prototype/note.txt"):
+            for forbidden in ("debian/control", "obs/package.xml", "gentoo/metadata/layout.conf", ".agents/AGENTS.md", "prototype/note.txt"):
                 target = repo / forbidden
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text("x\n", encoding="utf-8")
+
+            unlicensed_json = repo / "plugins" / "bad" / "kdeconnect_bad.json"
+            unlicensed_json.write_text('{"KPlugin": {}}\n', encoding="utf-8")
 
             _git(repo, "add", ".")
             _git(
@@ -269,9 +272,28 @@ class KdeComplianceTests(unittest.TestCase):
             self.assertIn("badplugin.cpp", joined)
             self.assertIn("debian/control", joined)
             self.assertIn("obs/package.xml", joined)
+            self.assertIn("gentoo/metadata/layout.conf", joined)
             self.assertIn(".agents/AGENTS.md", joined)
             self.assertIn("prototype/note.txt", joined)
+            self.assertIn("kdeconnect_bad.json", joined)
             self.assertIn("Co-authored-by", joined)
+
+    def test_upstream_branch_accepts_json_with_valid_license_sidecar(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            base = self._init_upstream_repo(repo)
+            _git(repo, "checkout", "-b", "work/jsonok")
+            meta = repo / "plugins" / "demo" / "kdeconnect_demo.json"
+            meta.parent.mkdir(parents=True)
+            meta.write_text('{"KPlugin": {}}\n', encoding="utf-8")
+            (repo / "plugins" / "demo" / "kdeconnect_demo.json.license").write_text(
+                "SPDX-FileCopyrightText: 2026 Dmitriy Volkov <dennshield@duck.com>\n"
+                "SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "Add demo json with license sidecar")
+            self.assertEqual(check_upstream_branch(repo, base), [])
 
 
 if __name__ == "__main__":

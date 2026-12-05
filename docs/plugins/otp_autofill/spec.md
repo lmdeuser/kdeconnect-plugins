@@ -27,10 +27,10 @@
   - Desktop (`kdeconnect-kde`):
     - `plugins/notifications/kdeconnect_notifications.json`: subscribes `kdeconnect_notifications` to `kdeconnect.sms.messages` so `Device::privateReceivedPacket` delivers real-time incoming SMS packets alongside `kdeconnect_sms`.
     - `plugins/notifications/otpcodeextractor.{h,cpp}`: pure, deterministic extraction helper unifying action-button code extraction, title/body keyword + token matching across English and Russian notifications, and `extractFromSmsBatch` (`batch <= 16`, `type == 1` inbox-only, `120 s` freshness window).
-    - `plugins/notifications/notification.h` (`actions()` getter), `notificationsplugin.{h,cpp}` (`maybeAutoCopyAuthCode`, `maybeAutoCopyAuthCodeFromSms`, shared 15-second cross-channel deduplication state, 60 s conditional clear), `plugins/notifications/CMakeLists.txt`.
+    - `plugins/notifications/notification.h` (`actions()` getter), `notificationsplugin.{h,cpp}` (`maybeAutoCopyAuthCode`, `maybeAutoCopyAuthCodeFromSms`, shared 15-second cross-channel deduplication state, application-lifetime 60 s conditional clear with monotonic generation guard), `kdeconnect_notifications_config.qml` KCM settings, `plugins/notifications/CMakeLists.txt`.
     - `tests/otpextractortest.cpp` registered in `tests/CMakeLists.txt`.
   - Android (`kdeconnect-android`):
-    - `src/main/java/org/kde/kdeconnect/plugins/sms/SmsRealtimePushHelper.kt` + `SMSPlugin.kt`: offloads update triggers onto `MessageLooper.handler` (never running SQLite on the UI thread), uses strictly-newer `date > previousTimestamp` bounds (`queryFloorTimestamp`) with a safe startup baseline on empty DBs, and pushes incoming inbox SMS deltas automatically when `READ_SMS` is granted without triggering bulk history sync.
+    - `src/main/java/org/kde/kdeconnect/plugins/sms/SmsRealtimePushHelper.kt` + `SMSPlugin.kt`: initializes baseline watermark and same-timestamp UID set before registering observers, offloads update triggers onto `MessageLooper.handler` (never running SQLite on the UI thread), deduplicates same-timestamp burst arrivals by `(date, uID)`, and pushes incoming inbox SMS deltas automatically when `READ_SMS` is granted without triggering bulk history sync.
     - `src/test/java/org/kde/kdeconnect/plugins/sms/SmsRealtimePushHelperTest.kt`.
 - **Session and capability isolation:** Runs strictly inside `kdeconnect_notifications` / `SMSPlugin`, honors `autoCopyAuthCode` config toggle, and avoids historical SMS flooding by rejecting batches larger than 16 messages or timestamps older than 120 seconds.
 

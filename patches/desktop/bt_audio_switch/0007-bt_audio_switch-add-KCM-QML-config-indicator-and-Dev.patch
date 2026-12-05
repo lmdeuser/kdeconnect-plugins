@@ -1,0 +1,456 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dmitriy Volkov <dennshield@duck.com>
+Date: Sat, 5 Dec 2026 13:55:02 +0500
+Subject: [PATCH 7/7] bt_audio_switch: add KCM QML config, indicator and
+ DevicePage actions, and desktop playback auto-claim
+
+
+diff --git a/app/qml/DevicePage.qml b/app/qml/DevicePage.qml
+index b1e4cc3f6d1c0a8b4619fd73ae835c41df641b09..bc5c909254b9cb57dc63a377d3adde9d756e22b6 100644
+--- a/app/qml/DevicePage.qml
++++ b/app/qml/DevicePage.qml
+@@ -253,6 +253,36 @@ Kirigami.ScrollablePage {
+                 onClick: () => findmyphoneIface.ring()
+                 device: root.currentDevice
+             },
++            PluginItem {
++                id: btAudioSwitchPlugin
++                readonly property QtObject btAudioSwitch: BtAudioSwitchDbusInterfaceFactory.create(root.currentDevice.id())
++                pluginName: "btaudioswitch"
++                iconNameOverride: "audio-headphones"
++                hidden: (btAudioSwitch.allowedHeadsetMacs?.length ?? 0) === 0
++                name: i18n("Claim headset audio")
++                onClick: () => {
++                    const macs = btAudioSwitch.allowedHeadsetMacs;
++                    for (let i = 0; i < macs.length; ++i) {
++                        btAudioSwitch.claimHeadset(macs[i], "manual");
++                    }
++                }
++                section: "action"
++                device: root.currentDevice
++            },
++            PluginItem {
++                pluginName: "btaudioswitch"
++                iconNameOverride: "audio-volume-muted"
++                hidden: (btAudioSwitchPlugin.btAudioSwitch.allowedHeadsetMacs?.length ?? 0) === 0
++                name: i18n("Release headset audio")
++                onClick: () => {
++                    const macs = btAudioSwitchPlugin.btAudioSwitch.allowedHeadsetMacs;
++                    for (let i = 0; i < macs.length; ++i) {
++                        btAudioSwitchPlugin.btAudioSwitch.releaseHeadset(macs[i]);
++                    }
++                }
++                section: "action"
++                device: root.currentDevice
++            },
+             PluginItem {
+                 readonly property var clipboardIface: ClipboardDbusInterfaceFactory.create(root.currentDevice.id())
+                 pluginName: "clipboard"
+diff --git a/indicator/deviceindicator.cpp b/indicator/deviceindicator.cpp
+index 7f94783a67e8a375f09bca3428714eb631ae4ff4..9d79309e4476a1d46fac32fd51b24eb9d2984c35 100644
+--- a/indicator/deviceindicator.cpp
++++ b/indicator/deviceindicator.cpp
+@@ -161,6 +161,39 @@ DeviceIndicator::DeviceIndicator(DeviceDbusInterface *device)
+             }
+         },
+         this);
++
++    // Bluetooth Audio Handoff
++    auto *btAudioIface = new BtAudioSwitchDbusInterface(device->id(), this);
++    auto btClaimAction = addAction(QIcon::fromTheme(QStringLiteral("audio-headphones")), i18n("Claim headset audio"));
++    auto btReleaseAction = addAction(QIcon::fromTheme(QStringLiteral("audio-volume-muted")), i18n("Release headset audio"));
++    btClaimAction->setVisible(false);
++    btReleaseAction->setVisible(false);
++    btClaimAction->setProperty("btPluginAvailable", false);
++    auto updateBtActions = [btAudioIface, btClaimAction, btReleaseAction]() {
++        const bool visible = btClaimAction->property("btPluginAvailable").toBool() && !btAudioIface->allowedHeadsetMacs().isEmpty();
++        btClaimAction->setVisible(visible);
++        btReleaseAction->setVisible(visible);
++    };
++    connect(btAudioIface, &BtAudioSwitchDbusInterface::allowedHeadsetMacsChangedProxy, this, updateBtActions);
++    connect(btClaimAction, &QAction::triggered, this, [btAudioIface]() {
++        const QStringList macs = btAudioIface->allowedHeadsetMacs();
++        for (const QString &mac : macs) {
++            btAudioIface->claimHeadset(mac, QStringLiteral("manual"));
++        }
++    });
++    connect(btReleaseAction, &QAction::triggered, this, [btAudioIface]() {
++        const QStringList macs = btAudioIface->allowedHeadsetMacs();
++        for (const QString &mac : macs) {
++            btAudioIface->releaseHeadset(mac);
++        }
++    });
++    setWhenAvailable(
++        device->hasPlugin(QStringLiteral("kdeconnect_btaudioswitch")),
++        [btClaimAction, updateBtActions](bool error, bool available) {
++            btClaimAction->setProperty("btPluginAvailable", available && !error);
++            updateBtActions();
++        },
++        this);
+ }
+ 
+ #include "moc_deviceindicator.cpp"
+diff --git a/plugins/bt_audio_switch/CMakeLists.txt b/plugins/bt_audio_switch/CMakeLists.txt
+index 524f6e5038f7f2210ecd6c836752f376932a70ee..5f303615a1926d344b84442d062f43f766f54731 100644
+--- a/plugins/bt_audio_switch/CMakeLists.txt
++++ b/plugins/bt_audio_switch/CMakeLists.txt
+@@ -25,6 +25,8 @@ target_link_libraries(kdeconnect_btaudioswitch
+     KF6::PulseAudioQt
+ )
+ 
++install(FILES "kdeconnect_btaudioswitch_config.qml" DESTINATION ${KDE_INSTALL_DATADIR}/kdeconnect)
++
+ if(BUILD_TESTING)
+     find_package(Qt6 ${QT_MIN_VERSION} REQUIRED COMPONENTS Test)
+     ecm_add_test(btaudioswitchtest.cpp
+diff --git a/plugins/bt_audio_switch/btaudioswitchlogic.cpp b/plugins/bt_audio_switch/btaudioswitchlogic.cpp
+index 0774b1c1438c6eb6a436b095c90462f677581010..07d18d11d3effabb42c62209d75795253f6abf05 100644
+--- a/plugins/bt_audio_switch/btaudioswitchlogic.cpp
++++ b/plugins/bt_audio_switch/btaudioswitchlogic.cpp
+@@ -124,6 +124,30 @@ QString reasonToString(SwitchReason reason)
+     return QStringLiteral("media");
+ }
+ 
++bool isAutoClaimEligiblePlaybackStream(bool virtualStream,
++                                       bool corked,
++                                       bool muted,
++                                       const QString &mediaRole,
++                                       const QString &appName,
++                                       const QString &streamName)
++{
++    if (virtualStream || corked || muted) {
++        return false;
++    }
++    const QString role = mediaRole.trimmed().toLower();
++    if (role == QLatin1String("event") || role == QLatin1String("notification") || role == QLatin1String("filter")) {
++        return false;
++    }
++    const QString combined = (appName + QLatin1Char(' ') + streamName).toLower();
++    if (combined.contains(QLatin1String("bluez_input"))
++        || combined.contains(QLatin1String("loopback"))
++        || combined.contains(QLatin1String("kdeconnect-screenstream"))
++        || combined.contains(QLatin1String("screenstream"))) {
++        return false;
++    }
++    return true;
++}
++
+ void BtAudioCoordinator::setAllowlist(const QStringList &rawMacs)
+ {
+     m_allowlist = normalizeAllowlist(rawMacs);
+@@ -140,6 +164,17 @@ bool BtAudioCoordinator::isAllowed(const QString &canonicalMac) const
+     return !clean.isEmpty() && m_allowlist.contains(clean);
+ }
+ 
++QStringList BtAudioCoordinator::remoteOwnedAllowlistedMacs() const
++{
++    QStringList out;
++    for (const QString &mac : m_allowlist) {
++        if (m_states.value(mac).owner == Owner::Remote) {
++            out.append(mac);
++        }
++    }
++    return out;
++}
++
+ TransitionDecision BtAudioCoordinator::evaluateTransition(const QString &rawMac, Owner targetOwner, SwitchReason reason, qint64 nowMs)
+ {
+     TransitionDecision decision;
+diff --git a/plugins/bt_audio_switch/btaudioswitchlogic.h b/plugins/bt_audio_switch/btaudioswitchlogic.h
+index 741e8f602990a6a470038571aa78ce4d70aff554..d1533d13b9bc77f78bc06a6cfaf2fa113caca59e 100644
+--- a/plugins/bt_audio_switch/btaudioswitchlogic.h
++++ b/plugins/bt_audio_switch/btaudioswitchlogic.h
+@@ -46,6 +46,12 @@ QString bluezSinkPrefix(const QString &canonicalMac);
+ bool isValidAction(const QString &action);
+ SwitchReason reasonFromString(const QString &raw, bool *ok = nullptr);
+ QString reasonToString(SwitchReason reason);
++bool isAutoClaimEligiblePlaybackStream(bool virtualStream,
++                                       bool corked,
++                                       bool muted,
++                                       const QString &mediaRole,
++                                       const QString &appName,
++                                       const QString &streamName);
+ 
+ struct TransitionDecision {
+     bool accepted = false;
+@@ -60,6 +66,7 @@ public:
+     void setAllowlist(const QStringList &rawMacs);
+     QStringList allowlist() const;
+     bool isAllowed(const QString &canonicalMac) const;
++    QStringList remoteOwnedAllowlistedMacs() const;
+ 
+     TransitionDecision evaluateTransition(const QString &rawMac, Owner targetOwner, SwitchReason reason, qint64 nowMs);
+     TransitionDecision acceptRemoteRelease(const QString &rawMac, SwitchReason reason, qint64 nowMs);
+diff --git a/plugins/bt_audio_switch/btaudioswitchplugin.cpp b/plugins/bt_audio_switch/btaudioswitchplugin.cpp
+index 164ae18ca0ff1757d54e8ad29d4a16f5fbc0b106..2791dce7f8c70d8795372e28d1a85e6308a43643 100644
+--- a/plugins/bt_audio_switch/btaudioswitchplugin.cpp
++++ b/plugins/bt_audio_switch/btaudioswitchplugin.cpp
+@@ -11,6 +11,7 @@
+ #include <KPluginFactory>
+ #include <PulseAudioQt/Context>
+ #include <PulseAudioQt/Sink>
++#include <PulseAudioQt/SinkInput>
+ 
+ #include <QDBusArgument>
+ #include <QDBusConnection>
+@@ -87,16 +88,83 @@ BtAudioSwitchPlugin::BtAudioSwitchPlugin(QObject *parent, const QVariantList &ar
+     connect(m_pendingSinkTimer, &QTimer::timeout, this, [this] {
+         tryApplyPendingSinks();
+     });
+-    if (PulseAudioQt::Context *ctx = PulseAudioQt::Context::instance()) {
+-        connect(ctx, &PulseAudioQt::Context::sinkAdded, this, [this] {
+-            tryApplyPendingSinks();
+-        });
+-        m_sinkSignalConnected = true;
+-    }
++    attachPulseAudioObservers();
+     connect(config(), &KdeConnectPluginConfig::configChanged, this, &BtAudioSwitchPlugin::onConfigChanged);
+     onConfigChanged();
+ }
+ 
++void BtAudioSwitchPlugin::attachPulseAudioObservers()
++{
++    PulseAudioQt::Context *ctx = PulseAudioQt::Context::instance();
++    if (!ctx || m_sinkSignalConnected) {
++        return;
++    }
++    m_sinkSignalConnected = true;
++    connect(ctx, &PulseAudioQt::Context::sinkAdded, this, [this] {
++        tryApplyPendingSinks();
++    });
++    connect(ctx, &PulseAudioQt::Context::sinkInputAdded, this, [this](PulseAudioQt::SinkInput *sinkInput) {
++        watchSinkInput(sinkInput);
++        evaluateDesktopPlaybackAutoClaim(sinkInput);
++    });
++    const auto existingInputs = ctx->sinkInputs();
++    for (PulseAudioQt::SinkInput *input : existingInputs) {
++        watchSinkInput(input);
++    }
++}
++
++void BtAudioSwitchPlugin::watchSinkInput(PulseAudioQt::SinkInput *sinkInput)
++{
++    if (!sinkInput) {
++        return;
++    }
++    connect(sinkInput,
++            &PulseAudioQt::Stream::corkedChanged,
++            this,
++            &BtAudioSwitchPlugin::onWatchedSinkInputChanged,
++            Qt::UniqueConnection);
++    connect(sinkInput,
++            &PulseAudioQt::VolumeObject::mutedChanged,
++            this,
++            &BtAudioSwitchPlugin::onWatchedSinkInputChanged,
++            Qt::UniqueConnection);
++}
++
++void BtAudioSwitchPlugin::onWatchedSinkInputChanged()
++{
++    if (auto *sinkInput = qobject_cast<PulseAudioQt::SinkInput *>(sender())) {
++        evaluateDesktopPlaybackAutoClaim(sinkInput);
++    }
++}
++
++bool BtAudioSwitchPlugin::isScreenStreamActive() const
++{
++    if (KdeConnectPlugin *ssPlugin = device()->plugin(QStringLiteral("kdeconnect_screenstream"))) {
++        return ssPlugin->property("active").toBool();
++    }
++    return false;
++}
++
++void BtAudioSwitchPlugin::evaluateDesktopPlaybackAutoClaim(PulseAudioQt::SinkInput *sinkInput)
++{
++    if (!m_autoSwitch || !sinkInput || isScreenStreamActive()) {
++        return;
++    }
++    const QVariantMap props = sinkInput->properties();
++    const QString mediaRole = props.value(QStringLiteral("media.role")).toString();
++    const QString appName = props.value(QStringLiteral("application.name")).toString();
++    const QString streamName = sinkInput->name().isEmpty() ? props.value(QStringLiteral("media.name")).toString() : sinkInput->name();
++    if (!BtAudioSwitch::isAutoClaimEligiblePlaybackStream(
++            sinkInput->isVirtualStream(), sinkInput->isCorked(), sinkInput->isMuted(), mediaRole, appName, streamName)) {
++        return;
++    }
++
++    const QStringList remoteMacs = m_coordinator.remoteOwnedAllowlistedMacs();
++    for (const QString &mac : remoteMacs) {
++        claimHeadset(mac, QStringLiteral("media"));
++    }
++}
++
+ qint64 BtAudioSwitchPlugin::monotonicNowMs() const
+ {
+     return m_monotonicClock.elapsed();
+@@ -361,10 +429,7 @@ bool BtAudioSwitchPlugin::selectPipeWireSinkForMac(const QString &canonicalMac,
+         return false;
+     }
+     if (!m_sinkSignalConnected) {
+-        connect(ctx, &PulseAudioQt::Context::sinkAdded, this, [this] {
+-            tryApplyPendingSinks();
+-        });
+-        m_sinkSignalConnected = true;
++        attachPulseAudioObservers();
+     }
+     if (ctx->isValid()) {
+         const auto sinks = ctx->sinks();
+diff --git a/plugins/bt_audio_switch/btaudioswitchplugin.h b/plugins/bt_audio_switch/btaudioswitchplugin.h
+index f4afbd44704ece8609d704070dc60a9c640b5e98..d80f005a558ca7e4ddb2659d71c1c69b077f5c7c 100644
+--- a/plugins/bt_audio_switch/btaudioswitchplugin.h
++++ b/plugins/bt_audio_switch/btaudioswitchplugin.h
+@@ -19,6 +19,11 @@
+ 
+ class QTimer;
+ 
++namespace PulseAudioQt
++{
++class SinkInput;
++}
++
+ #define PACKET_TYPE_BTAUDIOSWITCH QStringLiteral("kdeconnect.btaudioswitch")
+ 
+ class BtAudioSwitchPlugin : public KdeConnectPlugin
+@@ -44,6 +49,7 @@ Q_SIGNALS:
+ 
+ private Q_SLOTS:
+     void onConfigChanged();
++    void onWatchedSinkInputChanged();
+ 
+ private:
+     struct PendingSinkEntry {
+@@ -61,6 +67,10 @@ private:
+     void clearPendingSinkForMac(const QString &canonicalMac);
+     void schedulePendingSinkTimer();
+     void tryApplyPendingSinks();
++    void attachPulseAudioObservers();
++    void watchSinkInput(PulseAudioQt::SinkInput *sinkInput);
++    void evaluateDesktopPlaybackAutoClaim(PulseAudioQt::SinkInput *sinkInput);
++    bool isScreenStreamActive() const;
+ 
+     BtAudioSwitch::BtAudioCoordinator m_coordinator;
+     QElapsedTimer m_monotonicClock;
+diff --git a/plugins/bt_audio_switch/btaudioswitchtest.cpp b/plugins/bt_audio_switch/btaudioswitchtest.cpp
+index ad4370a8dd2171c275a7b31108e0728c63aa63c6..1d3cbfb92a62c1bdb6a39efdb0fdc6b2a63bc37b 100644
+--- a/plugins/bt_audio_switch/btaudioswitchtest.cpp
++++ b/plugins/bt_audio_switch/btaudioswitchtest.cpp
+@@ -139,6 +139,36 @@ private Q_SLOTS:
+         QCOMPARE(acceptedRelease.delayMs, BtAudioSwitch::kSinglePointYieldMs);
+         QCOMPARE(coord.ownerFor(QStringLiteral("AA:BB:CC:DD:EE:FF")), BtAudioSwitch::Owner::Desktop);
+     }
++
++    void testDesktopPlaybackAutoClaimFilteringAndRemoteOwnedSelection()
++    {
++        QVERIFY(BtAudioSwitch::isAutoClaimEligiblePlaybackStream(
++            false, false, false, QStringLiteral("music"), QStringLiteral("Firefox"), QStringLiteral("YouTube")));
++        QVERIFY(BtAudioSwitch::isAutoClaimEligiblePlaybackStream(
++            false, false, false, QString(), QStringLiteral("mpv"), QStringLiteral("video.mkv")));
++        QVERIFY(!BtAudioSwitch::isAutoClaimEligiblePlaybackStream(
++            true, false, false, QStringLiteral("music"), QStringLiteral("Firefox"), QStringLiteral("Virtual")));
++        QVERIFY(!BtAudioSwitch::isAutoClaimEligiblePlaybackStream(
++            false, true, false, QStringLiteral("music"), QStringLiteral("Firefox"), QStringLiteral("Paused")));
++        QVERIFY(!BtAudioSwitch::isAutoClaimEligiblePlaybackStream(
++            false, false, true, QStringLiteral("music"), QStringLiteral("Firefox"), QStringLiteral("Muted")));
++        QVERIFY(!BtAudioSwitch::isAutoClaimEligiblePlaybackStream(
++            false, false, false, QStringLiteral("event"), QStringLiteral("Plasma"), QStringLiteral("Notification")));
++        QVERIFY(!BtAudioSwitch::isAutoClaimEligiblePlaybackStream(
++            false, false, false, QStringLiteral("notification"), QStringLiteral("Plasma"), QStringLiteral("Ding")));
++        QVERIFY(!BtAudioSwitch::isAutoClaimEligiblePlaybackStream(
++            false, false, false, QString(), QStringLiteral("kdeconnect-screenstream-viewer"), QStringLiteral("PCM")));
++        QVERIFY(!BtAudioSwitch::isAutoClaimEligiblePlaybackStream(
++            false, false, false, QString(), QStringLiteral("PipeWire"), QStringLiteral("bluez_input.AA_BB")));
++
++        BtAudioSwitch::BtAudioCoordinator coord;
++        coord.setAllowlist({QStringLiteral("AA:BB:CC:DD:EE:FF"), QStringLiteral("11:22:33:44:55:66")});
++        QVERIFY(coord.remoteOwnedAllowlistedMacs().isEmpty());
++
++        coord.evaluateTransition(QStringLiteral("AA:BB:CC:DD:EE:FF"), BtAudioSwitch::Owner::Remote, BtAudioSwitch::SwitchReason::Media, 10000);
++        coord.evaluateTransition(QStringLiteral("11:22:33:44:55:66"), BtAudioSwitch::Owner::Desktop, BtAudioSwitch::SwitchReason::Manual, 10000);
++        QCOMPARE(coord.remoteOwnedAllowlistedMacs(), QStringList({QStringLiteral("AA:BB:CC:DD:EE:FF")}));
++    }
+ };
+ 
+ QTEST_MAIN(BtAudioSwitchTest)
+diff --git a/plugins/bt_audio_switch/kdeconnect_btaudioswitch_config.qml b/plugins/bt_audio_switch/kdeconnect_btaudioswitch_config.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..c58f0d255083658ffd0e1210f5d08dfcb94b9637
+--- /dev/null
++++ b/plugins/bt_audio_switch/kdeconnect_btaudioswitch_config.qml
+@@ -0,0 +1,77 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Dmitriy Volkov <dennshield@duck.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++import QtQuick
++import QtQuick.Controls as QQC2
++import QtQuick.Layouts
++import org.kde.kdeconnect 1.0
++import org.kde.kirigami as Kirigami
++
++Kirigami.ScrollablePage {
++    id: root
++
++    property string device
++
++    function loadValues() {
++        autoSwitchCheck.checked = config.getBool("autoSwitch", true)
++        macsField.text = config.getString("allowedHeadsetMacs", "")
++        adapterField.text = config.getString("adapterPath", "/org/bluez/hci0")
++    }
++
++    function saveFields() {
++        config.set("allowedHeadsetMacs", macsField.text.trim())
++        const adapter = adapterField.text.trim()
++        config.set("adapterPath", adapter.length > 0 ? adapter : "/org/bluez/hci0")
++    }
++
++    actions: Kirigami.Action {
++        icon.name: "dialog-ok"
++        text: i18nd("kdeconnect-plugins", "Apply")
++        onTriggered: root.saveFields()
++    }
++
++    Component.onCompleted: loadValues()
++
++    Kirigami.FormLayout {
++        KdeConnectPluginConfig {
++            id: config
++            deviceId: root.device
++            pluginName: "kdeconnect_btaudioswitch"
++            onConfigChanged: root.loadValues()
++        }
++
++        QQC2.CheckBox {
++            id: autoSwitchCheck
++            text: i18nd("kdeconnect-plugins", "Automatically hand off allowlisted Bluetooth headsets when playback starts")
++            onClicked: config.set("autoSwitch", checked)
++        }
++
++        QQC2.TextField {
++            id: macsField
++            Kirigami.FormData.label: i18nd("kdeconnect-plugins", "Allowed headset MAC addresses:")
++            placeholderText: i18nd("kdeconnect-plugins", "AA:BB:CC:DD:EE:FF, 11:22:33:44:55:66")
++            onEditingFinished: config.set("allowedHeadsetMacs", text.trim())
++        }
++
++        QQC2.TextField {
++            id: adapterField
++            Kirigami.FormData.label: i18nd("kdeconnect-plugins", "Preferred BlueZ adapter path:")
++            placeholderText: "/org/bluez/hci0"
++            onEditingFinished: {
++                const adapter = text.trim()
++                config.set("adapterPath", adapter.length > 0 ? adapter : "/org/bluez/hci0")
++            }
++        }
++
++        QQC2.Label {
++            Layout.fillWidth: true
++            wrapMode: Text.WordWrap
++            font: Kirigami.Theme.smallFont
++            opacity: 0.75
++            text: i18nd("kdeconnect-plugins", "Enter comma-separated Bluetooth MAC addresses paired with both this computer and your Android device (up to 16 entries). Only allowlisted headsets are switched.")
++        }
++    }
++}

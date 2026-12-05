@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dmitriy Volkov <dennshield@duck.com>
+Date: Sat, 5 Dec 2026 13:55:01 +0500
+Subject: [PATCH 5/5] otp_autofill: add KCM QML settings page for
+ autoCopyAuthCode
+
+
+diff --git a/plugins/notifications/CMakeLists.txt b/plugins/notifications/CMakeLists.txt
+index ac8551b003297dead2765bce50402413a7f81f80..347b0a4c36564031a4c00d6f6f2f7e2fdf27e1af 100644
+--- a/plugins/notifications/CMakeLists.txt
++++ b/plugins/notifications/CMakeLists.txt
+@@ -16,3 +16,5 @@ target_link_libraries(kdeconnect_notifications
+ if (WITH_X11)
+     target_link_libraries(kdeconnect_notifications Qt6::GuiPrivate)
+ endif()
++
++install(FILES "kdeconnect_notifications_config.qml" DESTINATION ${KDE_INSTALL_DATADIR}/kdeconnect)
+diff --git a/plugins/notifications/kdeconnect_notifications_config.qml b/plugins/notifications/kdeconnect_notifications_config.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..6761296f93293cc871a6c9a5b44efd3b24adfbab
+--- /dev/null
++++ b/plugins/notifications/kdeconnect_notifications_config.qml
+@@ -0,0 +1,46 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Dmitriy Volkov <dennshield@duck.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++import QtQuick
++import QtQuick.Controls as QQC2
++import QtQuick.Layouts
++import org.kde.kdeconnect 1.0
++import org.kde.kirigami as Kirigami
++
++Kirigami.ScrollablePage {
++    id: root
++
++    property string device
++
++    Component.onCompleted: {
++        autoCopyOtpCheck.checked = config.getBool("autoCopyAuthCode", true)
++    }
++
++    Kirigami.FormLayout {
++        KdeConnectPluginConfig {
++            id: config
++            deviceId: root.device
++            pluginName: "kdeconnect_notifications"
++            onConfigChanged: {
++                autoCopyOtpCheck.checked = getBool("autoCopyAuthCode", true)
++            }
++        }
++
++        QQC2.CheckBox {
++            id: autoCopyOtpCheck
++            text: i18nd("kdeconnect-plugins", "Automatically copy one-time verification codes (OTP) to clipboard")
++            onClicked: config.set("autoCopyAuthCode", checked)
++        }
++
++        QQC2.Label {
++            Layout.fillWidth: true
++            wrapMode: Text.WordWrap
++            font: Kirigami.Theme.smallFont
++            opacity: 0.75
++            text: i18nd("kdeconnect-plugins", "Detected codes from notifications and SMS are marked as secret and automatically cleared from the clipboard after 60 seconds.")
++        }
++    }
++}

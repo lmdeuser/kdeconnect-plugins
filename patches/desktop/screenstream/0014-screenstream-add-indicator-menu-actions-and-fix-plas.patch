@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dmitriy Volkov <dennshield@duck.com>
+Date: Sat, 5 Dec 2026 13:55:01 +0500
+Subject: [PATCH 14/14] screenstream: add indicator menu actions and fix
+ plasmoid button binding and async errors
+
+
+diff --git a/app/qml/DevicePage.qml b/app/qml/DevicePage.qml
+index eb230824c749c45ea92e0675272c61ac7b5581f8..179a425dfded54501166c86cc2ed8616ffac966d 100644
+--- a/app/qml/DevicePage.qml
++++ b/app/qml/DevicePage.qml
+@@ -309,6 +309,14 @@ Kirigami.ScrollablePage {
+                         }
+                     }
+                 }
++                readonly property Connections errorWatcher: Connections {
++                    target: screenStreamPlugin.screenStream
++                    function onLastErrorChanged() {
++                        if (screenStreamPlugin.screenStream.lastError.length > 0) {
++                            showPassiveNotification(screenStreamPlugin.screenStream.lastError)
++                        }
++                    }
++                }
+                 section: "action"
+                 device: root.currentDevice
+             },
+diff --git a/indicator/deviceindicator.cpp b/indicator/deviceindicator.cpp
+index 7f94783a67e8a375f09bca3428714eb631ae4ff4..d8e7103103cb095305db109a4da8ee1669f3ba2b 100644
+--- a/indicator/deviceindicator.cpp
++++ b/indicator/deviceindicator.cpp
+@@ -80,6 +80,38 @@ DeviceIndicator::DeviceIndicator(DeviceDbusInterface *device)
+         },
+         this);
+ 
++    // Screen Stream
++    auto *screenStreamIface = new ScreenStreamDbusInterface(device->id(), this);
++    auto screenStreamToggle = addAction(QIcon::fromTheme(QStringLiteral("video-display")), i18n("View device screen"));
++    auto updateScreenStreamAction = [screenStreamToggle, screenStreamIface]() {
++        const bool isActive = screenStreamIface->active();
++        screenStreamToggle->setIcon(QIcon::fromTheme(isActive ? QStringLiteral("media-playback-stop") : QStringLiteral("video-display")));
++        screenStreamToggle->setText(isActive ? i18n("Stop screen stream") : i18n("View device screen"));
++    };
++    connect(screenStreamIface, &ScreenStreamDbusInterface::activeChanged, this, updateScreenStreamAction);
++    connect(screenStreamToggle, &QAction::triggered, this, [screenStreamIface]() {
++        if (screenStreamIface->active()) {
++            screenStreamIface->stopStream();
++        } else {
++            screenStreamIface->startStream();
++        }
++    });
++    auto wakeScreenAction = addAction(QIcon::fromTheme(QStringLiteral("preferences-desktop-display")), i18n("Wake device screen"));
++    connect(wakeScreenAction, &QAction::triggered, this, [screenStreamIface]() {
++        screenStreamIface->wakeScreen();
++    });
++    setWhenAvailable(
++        device->hasPlugin(QStringLiteral("kdeconnect_screenstream")),
++        [screenStreamToggle, wakeScreenAction, updateScreenStreamAction](bool error, bool available) {
++            const bool visible = available && !error;
++            screenStreamToggle->setVisible(visible);
++            wakeScreenAction->setVisible(visible);
++            if (visible) {
++                updateScreenStreamAction();
++            }
++        },
++        this);
++
+     // Find device
+     auto findDevice = addAction(QIcon::fromTheme(QStringLiteral("irc-voice")), i18nc("@action:inmenu play bell sound", "Ring device"));
+     connect(findDevice, &QAction::triggered, device, [device]() {
+diff --git a/plasmoid/package/contents/ui/DeviceDelegate.qml b/plasmoid/package/contents/ui/DeviceDelegate.qml
+index 80c8af7517e5b763a157d7aef1c6868cf797ab7f..a1fbe4e687e231c96b72dd845173f3ac8aff9530 100644
+--- a/plasmoid/package/contents/ui/DeviceDelegate.qml
++++ b/plasmoid/package/contents/ui/DeviceDelegate.qml
+@@ -94,6 +94,16 @@ PlasmaComponents.ItemDelegate {
+         title: i18n("Screen Stream is not available")
+     }
+ 
++    Connections {
++        target: screenstream.plugin
++        function onLastErrorChanged(): void {
++            if (screenstream.plugin && screenstream.plugin.lastError.length > 0) {
++                screenStreamPrompt.subtitle = screenstream.plugin.lastError;
++                screenStreamPrompt.visible = true;
++            }
++        }
++    }
++
+     function toggleScreenStream(): void {
+         if (!screenstream.plugin) {
+             return;
+@@ -102,9 +112,12 @@ PlasmaComponents.ItemDelegate {
+             screenstream.plugin.stopStream();
+             screenStreamPrompt.visible = false;
+         } else {
++            screenStreamPrompt.visible = false;
+             screenstream.plugin.startStream();
+-            screenStreamPrompt.subtitle = screenstream.plugin.lastError;
+-            screenStreamPrompt.visible = screenStreamPrompt.subtitle.length > 0;
++            if (screenstream.plugin.lastError.length > 0) {
++                screenStreamPrompt.subtitle = screenstream.plugin.lastError;
++                screenStreamPrompt.visible = true;
++            }
+         }
+     }
+ 
+@@ -306,11 +319,11 @@ PlasmaComponents.ItemDelegate {
+                         icon.height: Kirigami.Units.iconSizes.small
+                         visible: screenstream.available
+                         display: PlasmaComponents.AbstractButton.IconOnly
+-                        checked: visible && !!screenstream.plugin?.active
+-                        checkable: true
++                        highlighted: visible && !!screenstream.plugin?.active
++                        checkable: false
+ 
+                         hoverEnabled: true
+-                        PlasmaComponents.ToolTip.text: checked ? i18n("Stop screen stream") : i18n("View device screen")
++                        PlasmaComponents.ToolTip.text: (screenstream.plugin?.active ?? false) ? i18n("Stop screen stream") : i18n("View device screen")
+ 
+                         onClicked: root.toggleScreenStream()
+                     }

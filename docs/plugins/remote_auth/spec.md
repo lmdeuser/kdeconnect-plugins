@@ -22,19 +22,20 @@
 
 - **Existing plugins reused:** Existing `LockDevicePlugin` (`plugins/lockdevice/`) pattern for `org.freedesktop.login1` interaction over system D-Bus and KDE Connect's paired mutual-TLS link (`Device::sendPacket` over TLS).
 - **New plugin components (planned Wave 2):**
-  - Desktop `plugins/remote_auth/`: `RemoteAuthPlugin` managing cryptographically random challenges, TTL timers, rate-limiting, D-Bus methods (`requestApproval`, `requestSessionUnlock`), and opt-in `login1` unlock (`unlockAllowed` setting, default `false`).
-  - Android `plugins/remoteauth/`: `RemoteAuthPlugin.kt`, `RemoteAuthPromptActivity.kt` (`BiometricPrompt` + Keystore/HMAC challenge response).
+  - Desktop `plugins/remote_auth/`: `RemoteAuthPlugin` and `RemoteAuthManager` managing cryptographically random challenges, TTL timers (emitting `expired` for pruned challenges), rate-limiting, OpenSSL 3.x ECDSA P-256 `SHA256withECDSA` signature verification and per-device X.509 SPKI public key pinning (`pinnedKeyFingerprint`, `resetPinnedKey`), `kdeconnect_remoteauth_config.qml` KCM settings, `RemoteAuthDbusInterface` + `app/qml/DevicePage.qml` action, and opt-in `login1` unlock (`unlockAllowed` setting, default `false`, emitting `challengeResolved` after async `login1.Unlock()` finishes).
+  - Android `plugins/remoteauth/`: `RemoteAuthPlugin.kt`, `RemoteAuthKeystore.kt` (per-device `AndroidKeyStore` ECDSA P-256 keypair bound to `AUTH_BIOMETRIC_STRONG | AUTH_DEVICE_CREDENTIAL`), and `singleTop` `RemoteAuthPromptActivity.kt` signing via `BiometricPrompt.CryptoObject`.
 - **Session and capability isolation:** When `remote_auth` is disabled or `unlockAllowed` is `false`, `login1` session unlock packets are ignored regardless of TLS pairing state.
 
 ## 4. Protocol, Security, and Consent Model
 
 - **Packet types and schema:**
   - `kdeconnect.remoteauth.request` (Desktop -> Android): `{"challengeId": string, "nonce": base64 (32 bytes), "purpose": "confirm"|"unlock", "summary": string, "ttlMs": int}`.
-  - `kdeconnect.remoteauth` (Android -> Desktop): `{"challengeId": string, "nonce": base64, "approved": bool, "authType": "biometric"|"credential"|"denied"}`.
+  - `kdeconnect.remoteauth` (Android -> Desktop): `{"challengeId": string, "nonce": base64, "approved": bool, "authType": "biometric"|"credential"|"denied", "keyAlgorithm": "ECDSA_P256_SHA256", "signature": base64 (ASN.1 DER), "publicKey": base64 (X.509 SPKI DER)}` (cryptographic fields required whenever `approved == true`).
+  - Canonical signed payload (UTF-8): `kdeconnect.remoteauth.v2|<challengeId>|<nonceBase64>|<purpose>`.
 - **Untrusted input validation and replay defenses:**
-  - Desktop generates a 256-bit CSPRNG nonce (`QRandomGenerator::system()`), stores active pending challenge (max 1 pending per device or bounded map <= 4), enforces strict `30000 ms` expiration TTL, single-use consumption (`take()` before evaluation), and exponential cooldown after failed/rejected attempts (`max 5 / minute`).
-  - Reject any response with mismatched `challengeId`, mismatched `nonce`, expired timestamp, or `approved != true`.
-  - Android refuses background silent approval and always requires an interactive `BiometricPrompt` interaction showing device name and action summary.
+  - Desktop generates a 256-bit CSPRNG nonce (`QRandomGenerator::system()`), stores active pending challenge (bounded map `<= 4`), enforces strict `30000 ms` expiration TTL, single-use consumption (`take()` before evaluation), bounded field prechecks, rate-limiting (`max 5 failures / minute`), and OpenSSL 3.x ECDSA P-256 signature verification against the pinned device public key (TOFU on first valid signed approval; `key_mismatch` rejects key rotation until explicit KCM reset).
+  - Reject any response with mismatched `challengeId`, mismatched `nonce`, expired timestamp, missing/invalid ECDSA signature, key mismatch, or `approved != true`.
+  - Android refuses background silent approval, enforces strict input length caps before Base64/sanitization, and always requires an interactive `BiometricPrompt` + `CryptoObject` unlock showing device name and action summary.
 
 ## 5. Acceptance Evidence and Test Plan
 

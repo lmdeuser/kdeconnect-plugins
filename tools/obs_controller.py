@@ -394,6 +394,73 @@ def _lookup_package_state(project: str, package: str, distro: str, arch: str) ->
     return None
 
 
+def _parse_obs_build_srcmd5(xml_text: str) -> str | None:
+    """Extract built source revision md5 from OBS _buildinfo or _history XML."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+    for attr in ("verifymd5", "srcmd5"):
+        val = (root.attrib.get(attr) or "").strip()
+        if SRCMD5_RE.match(val):
+            return val
+    for tag in ("verifymd5", "srcmd5"):
+        elem = root.find(tag)
+        if elem is not None and elem.text:
+            val = elem.text.strip()
+            if SRCMD5_RE.match(val):
+                return val
+    entries = root.findall("entry") or root.findall("jobhist")
+    if entries:
+        last = entries[-1]
+        for attr in ("srcmd5", "verifymd5"):
+            val = (last.attrib.get(attr) or "").strip()
+            if SRCMD5_RE.match(val):
+                return val
+    return None
+
+
+def _lookup_built_srcmd5(
+    project: str,
+    package: str,
+    distro: str,
+    arch: str,
+    prefer_buildinfo: bool = False,
+) -> str | None:
+    """Query OBS build history/buildinfo for the srcmd5 that produced current binaries."""
+    paths = (
+        (
+            f"/build/{project}/{distro}/{arch}/_jobhistory?package={package}&limit=1",
+            f"/build/{project}/{distro}/{arch}/{package}/_buildinfo",
+            f"/build/{project}/{distro}/{arch}/{package}/_history?limit=1",
+        )
+        if prefer_buildinfo
+        else (
+            f"/build/{project}/{distro}/{arch}/{package}/_history?limit=1",
+            f"/build/{project}/{distro}/{arch}/{package}/_buildinfo",
+        )
+    )
+    for path in paths:
+        try:
+            xml_text = _osc_api(path)
+        except subprocess.CalledProcessError:
+            continue
+        parsed = _parse_obs_build_srcmd5(xml_text)
+        if parsed:
+            return parsed
+    return None
+
+
+def _is_terminal_non_succeeded(state_row: dict | None) -> bool:
+    return (
+        state_row is not None
+        and not state_row["dirty"]
+        and state_row["repo_code"] in SETTLED_REPO_CODES
+        and state_row["code"] not in IN_PROGRESS_STATES
+        and state_row["code"] != "succeeded"
+    )
+
+
 def _cmd_inspect_build(
     project: str,
     package: str,
@@ -401,15 +468,32 @@ def _cmd_inspect_build(
     arch: str,
     wait: bool,
     timeout_sec: int,
+    expected_srcmd5: str | None = None,
 ) -> int:
     deadline = time.monotonic() + timeout_sec
     state_row = _lookup_package_state(project, package, distro, arch)
+    prefer_bi = _is_terminal_non_succeeded(state_row)
+    built_srcmd5 = (
+        _lookup_built_srcmd5(project, package, distro, arch, prefer_buildinfo=prefer_bi)
+        if expected_srcmd5
+        else None
+    )
+    saw_in_progress = bool(
+        state_row and (state_row["dirty"] or state_row["code"] in IN_PROGRESS_STATES)
+    )
     while wait:
+        terminal_fail = _is_terminal_non_succeeded(state_row)
+        src_ready = (
+            (expected_srcmd5 is None)
+            or (built_srcmd5 == expected_srcmd5)
+            or (terminal_fail and saw_in_progress)
+        )
         if (
             state_row
             and not state_row["dirty"]
             and state_row["repo_code"] in SETTLED_REPO_CODES
             and state_row["code"] not in IN_PROGRESS_STATES
+            and src_ready
         ):
             break
         if time.monotonic() >= deadline:
@@ -419,17 +503,41 @@ def _cmd_inspect_build(
         repo_code = state_row["repo_code"] if state_row else "pending"
         dirty = state_row["dirty"] if state_row else True
         print(
-            f"Waiting for {package} ({distro}/{arch}): code={cur} repo_code={repo_code} dirty={dirty}",
+            f"Waiting for {package} ({distro}/{arch}): code={cur} repo_code={repo_code} "
+            f"dirty={dirty} built_srcmd5={built_srcmd5 or 'unknown'}",
             flush=True,
         )
         time.sleep(10)
         state_row = _lookup_package_state(project, package, distro, arch)
+        if state_row and (state_row["dirty"] or state_row["code"] in IN_PROGRESS_STATES):
+            saw_in_progress = True
+        if expected_srcmd5:
+            prefer_bi = _is_terminal_non_succeeded(state_row)
+            built_srcmd5 = _lookup_built_srcmd5(
+                project, package, distro, arch, prefer_buildinfo=prefer_bi
+            )
 
     if state_row is None:
         print(f"ERROR: No build result found for {project}/{package} ({distro}/{arch})", file=sys.stderr)
         return 1
 
     srcmd5 = ET.fromstring(_osc_api(f"/source/{project}/{package}")).attrib.get("srcmd5", "unknown")
+    if built_srcmd5 is None:
+        built_srcmd5 = _lookup_built_srcmd5(
+            project, package, distro, arch, prefer_buildinfo=(state_row["code"] != "succeeded")
+        )
+    if (
+        expected_srcmd5
+        and state_row["code"] == "succeeded"
+        and built_srcmd5
+        and built_srcmd5 != expected_srcmd5
+    ):
+        print(
+            f"ERROR: Built binaries for {project}/{package} are stale "
+            f"(built_srcmd5={built_srcmd5}, expected_srcmd5={expected_srcmd5})",
+            file=sys.stderr,
+        )
+        return 1
     log_text = ""
     try:
         log_text = _osc_api(f"/build/{project}/{distro}/{arch}/{package}/_log")
@@ -551,8 +659,18 @@ def _cmd_promote(
 
     deadline = time.monotonic() + timeout_sec
     state_row = _lookup_package_state(stable, package, distro, arch)
+    stable_srcmd5: str | None = None
     while wait:
-        if state_row and not state_row["dirty"] and state_row["repo_code"] == "published":
+        try:
+            stable_srcmd5 = ET.fromstring(_osc_api(f"/source/{stable}/{package}")).attrib.get("srcmd5", "")
+        except subprocess.CalledProcessError:
+            stable_srcmd5 = None
+        if (
+            state_row
+            and not state_row["dirty"]
+            and state_row["repo_code"] == "published"
+            and stable_srcmd5 == target_srcmd5
+        ):
             break
         if time.monotonic() >= deadline:
             print(f"ERROR: Timed out waiting for {stable}/{package} repository publish", file=sys.stderr)
@@ -560,7 +678,8 @@ def _cmd_promote(
         repo_code = state_row["repo_code"] if state_row else "pending"
         dirty = state_row["dirty"] if state_row else True
         print(
-            f"Waiting for {stable}/{package} ({distro}/{arch}): repo_code={repo_code} dirty={dirty}",
+            f"Waiting for {stable}/{package} ({distro}/{arch}): repo_code={repo_code} "
+            f"dirty={dirty} stable_srcmd5={stable_srcmd5 or 'unknown'}",
             flush=True,
         )
         time.sleep(5)
@@ -718,15 +837,32 @@ def _wait_for_staging_settlement(
     distro: str,
     arch: str,
     wait_sec: int,
+    expected_srcmd5: str | None = None,
 ) -> tuple[bool, dict | None]:
     deadline = time.monotonic() + max(0, wait_sec)
     state_row = _lookup_package_state(project, package, distro, arch)
+    prefer_bi = _is_terminal_non_succeeded(state_row)
+    built_srcmd5 = (
+        _lookup_built_srcmd5(project, package, distro, arch, prefer_buildinfo=prefer_bi)
+        if expected_srcmd5
+        else None
+    )
+    saw_in_progress = bool(
+        state_row and (state_row["dirty"] or state_row["code"] in IN_PROGRESS_STATES)
+    )
     while True:
+        terminal_fail = _is_terminal_non_succeeded(state_row)
+        src_ready = (
+            (expected_srcmd5 is None)
+            or (built_srcmd5 == expected_srcmd5)
+            or (terminal_fail and saw_in_progress)
+        )
         settled = (
             state_row is not None
             and not state_row["dirty"]
             and state_row["repo_code"] in SETTLED_REPO_CODES
             and state_row["code"] not in IN_PROGRESS_STATES
+            and src_ready
         )
         if settled:
             return True, state_row
@@ -737,11 +873,18 @@ def _wait_for_staging_settlement(
         dirty = state_row["dirty"] if state_row else True
         print(
             f"Waiting for staging settlement {project}/{package} ({distro}/{arch}): "
-            f"code={cur} repo_code={repo_code} dirty={dirty}",
+            f"code={cur} repo_code={repo_code} dirty={dirty} built_srcmd5={built_srcmd5 or 'unknown'}",
             flush=True,
         )
         time.sleep(min(15, max(1, int(deadline - time.monotonic()))))
         state_row = _lookup_package_state(project, package, distro, arch)
+        if state_row and (state_row["dirty"] or state_row["code"] in IN_PROGRESS_STATES):
+            saw_in_progress = True
+        if expected_srcmd5:
+            prefer_bi = _is_terminal_non_succeeded(state_row)
+            built_srcmd5 = _lookup_built_srcmd5(
+                project, package, distro, arch, prefer_buildinfo=prefer_bi
+            )
 
 
 def _find_libei_debs_dir(state_dir: Path) -> Path | None:
@@ -946,12 +1089,14 @@ def _execute_cycle_with_cleanup(
             _save_json(sync_path, sync_state)
 
         if candidate.get("stage") == "staging_uploaded":
+            expected_src = candidate.get("srcmd5")
             settled, row = _wait_for_staging_settlement(
                 DEFAULT_STAGING_PROJECT,
                 "kdeconnect",
                 DEFAULT_DISTRO,
                 DEFAULT_ARCH,
                 wait_sec,
+                expected_srcmd5=expected_src,
             )
             if not settled:
                 print(f"Staging build still in progress ({row}); will reconcile on next cycle.", flush=True)
@@ -964,6 +1109,7 @@ def _execute_cycle_with_cleanup(
                 DEFAULT_ARCH,
                 wait=False,
                 timeout_sec=60,
+                expected_srcmd5=expected_src,
             )
             latest = json.loads((STATE / "binaries" / "kdeconnect" / "latest.json").read_text(encoding="utf-8"))
             if inspect_rc != 0 or latest.get("srcmd5") != candidate.get("srcmd5"):

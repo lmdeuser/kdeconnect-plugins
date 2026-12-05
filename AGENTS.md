@@ -32,7 +32,7 @@ This repository (`lmdeuser/kdeconnect-plugins`) is the public engineering harnes
 - **Bounded local Android Studio / Gradle verification**: Android verification (`./gradlew` and Android Studio) may run locally on developer workstations under strict resource discipline: reuse the workstation's existing `GRADLE_USER_HOME`, `ANDROID_SDK_ROOT`, bundled Android Studio JBR, and a disk-backed `TMPDIR` (never `/tmp` or duplicate offline caches), without altering global user Gradle config files, with `--no-daemon --max-workers=2`, bounded JVM heap (`-Xmx2048m -XX:MaxMetaspaceSize=640m -Dkotlin.compiler.execution.strategy=in-process`), and lowered CPU/I/O priority (`nice -n 10 ionice -c 2 -n 7`).
 - **No GitHub Actions**: Never add `.github/workflows/` or use GitHub-hosted/self-hosted GitHub runners (paid).
 - **Explicit disk-backed `TMPDIR`**: Export a disk-backed `TMPDIR` (never `/tmp` or `tmpfs`) before running tools, tests, or controllers.
-- **Self-hosted OBS controller (`~/runners/kdeconnect-plugins`)**:
+- **Local OBS controller**: Run the project runner only on `astra-n100` in `~/runners/kdeconnect-plugins/`.
   - Runs host Python and `osc` directly via `tools/run-controller.sh` and `tools/cron-cycle.sh` without a controller Docker wrapper.
   - Docker is reserved strictly for isolated `.deb` verification checks, never as a controller wrapper or compiler.
   - Never run two OBS publishers concurrently or modify unrelated cron jobs or OBS projects.

@@ -554,12 +554,39 @@ class AndroidBuilderTests(unittest.TestCase):
         self.assertIn("Nice=10", service)
         self.assertIn("IOSchedulingClass=best-effort", service)
         self.assertIn("IOSchedulingPriority=7", service)
-        self.assertIn(f"{ROOT}/tools/run-android-builder.sh cycle", service)
+        self.assertNotIn("network-online.target", service)
+        self.assertIn(f'WorkingDirectory="{ROOT}"', service)
+        self.assertIn(f'ExecStart="{ROOT}/tools/run-android-builder.sh" cycle', service)
         self.assertIn("Persistent=true", timer)
         self.assertIn(f"OnCalendar={DEFAULT_CALENDAR}", timer)
 
+        special_service = render_service_unit(Path("/var/tmp/my 100% dir"))
+        self.assertIn('WorkingDirectory="/var/tmp/my 100%% dir"', special_service)
+        self.assertIn('ExecStart="/var/tmp/my 100%% dir/tools/run-android-builder.sh" cycle', special_service)
+
         with self.assertRaises(ValueError):
             validate_calendar("daily\nExecStart=/bin/evil")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_vm = base / "openjdk-21"
+            _make_executable(fake_vm / "bin" / "java", "#!/bin/sh\n")
+            gentoo_vm = base / "current-system-vm"
+            gentoo_vm.symlink_to(fake_vm)
+
+            orig_path = android_controller.Path
+
+            def fake_path(val: object, *rest: object) -> Path:
+                if str(val) == "/etc/java-config-2/current-system-vm" and not rest:
+                    return gentoo_vm
+                return orig_path(val, *rest)
+
+            with (
+                mock.patch.object(android_controller, "Path", side_effect=fake_path),
+                mock.patch.object(android_controller.shutil, "which", return_value=None),
+            ):
+                found = android_controller.find_java_home(None, env={}, home_dir=base / "no-home")
+                self.assertEqual(found, fake_vm.resolve())
 
         with tempfile.TemporaryDirectory() as tmp:
             unit_dir = Path(tmp) / "systemd-user"

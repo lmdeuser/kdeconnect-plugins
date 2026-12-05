@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Dmitriy Volkov <dennshield@duck.com>
 Date: Thu, 19 Nov 2026 16:21:49 +0500
-Subject: [PATCH 2/2] remoteauth: fix challenge deadline tracking, lockscreen
+Subject: [PATCH 2/3] remoteauth: fix challenge deadline tracking, lockscreen
  display, and displaced requests
 
 

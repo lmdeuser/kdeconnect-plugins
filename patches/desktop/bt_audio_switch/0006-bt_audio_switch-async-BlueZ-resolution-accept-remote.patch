@@ -1,0 +1,600 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dmitriy Volkov <dennshield@duck.com>
+Date: Sat, 5 Dec 2026 13:45:40 +0500
+Subject: [PATCH 6/7] bt_audio_switch: async BlueZ resolution, accept remote
+ release, monotonic clock, per-MAC pending sinks
+
+
+diff --git a/plugins/bt_audio_switch/btaudioswitchlogic.cpp b/plugins/bt_audio_switch/btaudioswitchlogic.cpp
+index a47f50704ab413ca67323b0888189d23b595f7c6..0774b1c1438c6eb6a436b095c90462f677581010 100644
+--- a/plugins/bt_audio_switch/btaudioswitchlogic.cpp
++++ b/plugins/bt_audio_switch/btaudioswitchlogic.cpp
+@@ -179,6 +179,32 @@ TransitionDecision BtAudioCoordinator::evaluateTransition(const QString &rawMac,
+     return decision;
+ }
+ 
++TransitionDecision BtAudioCoordinator::acceptRemoteRelease(const QString &rawMac, SwitchReason reason, qint64 nowMs)
++{
++    TransitionDecision decision;
++    const QString clean = normalizeMac(rawMac);
++    if (clean.isEmpty()) {
++        decision.rejectReason = QStringLiteral("invalid_mac");
++        return decision;
++    }
++    if (!m_allowlist.contains(clean)) {
++        decision.canonicalMac = clean;
++        decision.rejectReason = QStringLiteral("not_allowlisted");
++        return decision;
++    }
++
++    EntryState next;
++    next.owner = Owner::Desktop;
++    next.lastReason = reason;
++    next.lastTransitionMs = nowMs;
++    m_states.insert(clean, next);
++
++    decision.accepted = true;
++    decision.canonicalMac = clean;
++    decision.delayMs = kSinglePointYieldMs;
++    return decision;
++}
++
+ bool BtAudioCoordinator::forceRelease(const QString &rawMac, qint64 nowMs)
+ {
+     const QString clean = normalizeMac(rawMac);
+diff --git a/plugins/bt_audio_switch/btaudioswitchlogic.h b/plugins/bt_audio_switch/btaudioswitchlogic.h
+index 1f9b38007fd3f0f40ae1d230123411ad20664b22..741e8f602990a6a470038571aa78ce4d70aff554 100644
+--- a/plugins/bt_audio_switch/btaudioswitchlogic.h
++++ b/plugins/bt_audio_switch/btaudioswitchlogic.h
+@@ -62,6 +62,7 @@ public:
+     bool isAllowed(const QString &canonicalMac) const;
+ 
+     TransitionDecision evaluateTransition(const QString &rawMac, Owner targetOwner, SwitchReason reason, qint64 nowMs);
++    TransitionDecision acceptRemoteRelease(const QString &rawMac, SwitchReason reason, qint64 nowMs);
+     bool forceRelease(const QString &rawMac, qint64 nowMs);
+     Owner ownerFor(const QString &rawMac) const;
+ 
+diff --git a/plugins/bt_audio_switch/btaudioswitchplugin.cpp b/plugins/bt_audio_switch/btaudioswitchplugin.cpp
+index 4e7835d6188dbefcda6b96cd2b6176380912794e..164ae18ca0ff1757d54e8ad29d4a16f5fbc0b106 100644
+--- a/plugins/bt_audio_switch/btaudioswitchplugin.cpp
++++ b/plugins/bt_audio_switch/btaudioswitchplugin.cpp
+@@ -12,16 +12,68 @@
+ #include <PulseAudioQt/Context>
+ #include <PulseAudioQt/Sink>
+ 
++#include <QDBusArgument>
+ #include <QDBusConnection>
+ #include <QDBusMessage>
++#include <QDBusObjectPath>
+ #include <QDBusPendingCall>
++#include <QDBusPendingCallWatcher>
++#include <QDBusReply>
+ #include <QDateTime>
+ #include <QPointer>
+ #include <QTimer>
+ 
++#include <algorithm>
++#include <limits>
++
+ namespace
+ {
+ inline constexpr int kPendingSinkTimeoutMs = 5000;
++
++QString extractBluezDevicePathForMac(const QDBusMessage &reply, const QString &canonicalMac, const QString &preferredAdapterPath)
++{
++    if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty()) {
++        return {};
++    }
++    const QString preferredPrefix = preferredAdapterPath.trimmed().isEmpty()
++        ? QStringLiteral("/org/bluez/hci0/")
++        : (preferredAdapterPath.trimmed() + QLatin1Char('/'));
++    QString fallbackMatch;
++    const QDBusArgument rootArg = reply.arguments().constFirst().value<QDBusArgument>();
++    rootArg.beginMap();
++    while (!rootArg.atEnd()) {
++        QDBusObjectPath objPath;
++        rootArg.beginMapEntry();
++        rootArg >> objPath;
++        QString devAddress;
++        rootArg.beginMap();
++        while (!rootArg.atEnd()) {
++            QString ifaceName;
++            rootArg.beginMapEntry();
++            rootArg >> ifaceName;
++            QVariantMap props;
++            rootArg >> props;
++            if (ifaceName == QLatin1String("org.bluez.Device1")) {
++                devAddress = props.value(QStringLiteral("Address")).toString().trimmed();
++            }
++            rootArg.endMapEntry();
++        }
++        rootArg.endMap();
++        rootArg.endMapEntry();
++
++        if (!devAddress.isEmpty() && devAddress.compare(canonicalMac, Qt::CaseInsensitive) == 0) {
++            if (objPath.path().startsWith(preferredPrefix)) {
++                rootArg.endMap();
++                return objPath.path();
++            }
++            if (fallbackMatch.isEmpty()) {
++                fallbackMatch = objPath.path();
++            }
++        }
++    }
++    rootArg.endMap();
++    return fallbackMatch;
++}
+ }
+ 
+ K_PLUGIN_CLASS_WITH_JSON(BtAudioSwitchPlugin, "kdeconnect_btaudioswitch.json")
+@@ -30,14 +82,14 @@ BtAudioSwitchPlugin::BtAudioSwitchPlugin(QObject *parent, const QVariantList &ar
+     : KdeConnectPlugin(parent, args)
+     , m_pendingSinkTimer(new QTimer(this))
+ {
++    m_monotonicClock.start();
+     m_pendingSinkTimer->setSingleShot(true);
+     connect(m_pendingSinkTimer, &QTimer::timeout, this, [this] {
+-        m_pendingSinkMac.clear();
+-        m_pendingSinkGen = 0;
++        tryApplyPendingSinks();
+     });
+     if (PulseAudioQt::Context *ctx = PulseAudioQt::Context::instance()) {
+         connect(ctx, &PulseAudioQt::Context::sinkAdded, this, [this] {
+-            tryApplyPendingSink();
++            tryApplyPendingSinks();
+         });
+         m_sinkSignalConnected = true;
+     }
+@@ -45,6 +97,11 @@ BtAudioSwitchPlugin::BtAudioSwitchPlugin(QObject *parent, const QVariantList &ar
+     onConfigChanged();
+ }
+ 
++qint64 BtAudioSwitchPlugin::monotonicNowMs() const
++{
++    return m_monotonicClock.elapsed();
++}
++
+ QString BtAudioSwitchPlugin::dbusPath() const
+ {
+     return QLatin1String("/modules/kdeconnect/devices/%1/btaudioswitch").arg(device()->id());
+@@ -59,9 +116,14 @@ void BtAudioSwitchPlugin::onConfigChanged()
+     for (auto it = m_transitionGeneration.begin(); it != m_transitionGeneration.end(); ++it) {
+         ++(*it);
+     }
+-    if (!m_pendingSinkMac.isEmpty() && !m_coordinator.isAllowed(m_pendingSinkMac)) {
+-        clearPendingSinkForMac(m_pendingSinkMac);
++    for (auto it = m_pendingSinks.begin(); it != m_pendingSinks.end();) {
++        if (!m_coordinator.isAllowed(it.key())) {
++            it = m_pendingSinks.erase(it);
++        } else {
++            ++it;
++        }
+     }
++    schedulePendingSinkTimer();
+     m_autoSwitch = config()->getBool(QStringLiteral("autoSwitch"), true);
+     m_adapterPath = config()->getString(QStringLiteral("adapterPath"), QStringLiteral("/org/bluez/hci0"));
+     if (next != previous) {
+@@ -82,9 +144,14 @@ void BtAudioSwitchPlugin::setAllowedHeadsetMacs(const QStringList &macs)
+     for (auto it = m_transitionGeneration.begin(); it != m_transitionGeneration.end(); ++it) {
+         ++(*it);
+     }
+-    if (!m_pendingSinkMac.isEmpty() && !m_coordinator.isAllowed(m_pendingSinkMac)) {
+-        clearPendingSinkForMac(m_pendingSinkMac);
++    for (auto it = m_pendingSinks.begin(); it != m_pendingSinks.end();) {
++        if (!m_coordinator.isAllowed(it.key())) {
++            it = m_pendingSinks.erase(it);
++        } else {
++            ++it;
++        }
+     }
++    schedulePendingSinkTimer();
+     Q_EMIT allowedHeadsetMacsChanged(normalized);
+ }
+ 
+@@ -96,9 +163,10 @@ bool BtAudioSwitchPlugin::claimHeadset(const QString &mac, const QString &reason
+         return false;
+     }
+ 
+-    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
++    const qint64 monoMs = monotonicNowMs();
++    const qint64 wallMs = QDateTime::currentMSecsSinceEpoch();
+     const BtAudioSwitch::TransitionDecision decision =
+-        m_coordinator.evaluateTransition(mac, BtAudioSwitch::Owner::Desktop, parsedReason, nowMs);
++        m_coordinator.evaluateTransition(mac, BtAudioSwitch::Owner::Desktop, parsedReason, monoMs);
+     if (!decision.accepted) {
+         qCDebug(KDECONNECT_PLUGIN_BTAUDIOSWITCH) << "Claim rejected for" << mac << decision.rejectReason;
+         return false;
+@@ -106,7 +174,7 @@ bool BtAudioSwitchPlugin::claimHeadset(const QString &mac, const QString &reason
+ 
+     const quint64 gen = nextTransitionGeneration(decision.canonicalMac);
+     const QString reasonWire = BtAudioSwitch::reasonToString(parsedReason);
+-    sendSwitchPacket(QStringLiteral("claim"), decision.canonicalMac, reasonWire, nowMs);
++    sendSwitchPacket(QStringLiteral("claim"), decision.canonicalMac, reasonWire, wallMs);
+ 
+     if (decision.delayMs > 0) {
+         QPointer<BtAudioSwitchPlugin> guard(this);
+@@ -131,12 +199,13 @@ bool BtAudioSwitchPlugin::releaseHeadset(const QString &mac)
+     if (canonical.isEmpty() || !m_coordinator.isAllowed(canonical)) {
+         return false;
+     }
+-    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+-    m_coordinator.forceRelease(canonical, nowMs);
+-    nextTransitionGeneration(canonical);
++    const qint64 monoMs = monotonicNowMs();
++    const qint64 wallMs = QDateTime::currentMSecsSinceEpoch();
++    m_coordinator.forceRelease(canonical, monoMs);
++    const quint64 gen = nextTransitionGeneration(canonical);
+     clearPendingSinkForMac(canonical);
+-    disconnectBluezProfiles(canonical);
+-    sendSwitchPacket(QStringLiteral("release"), canonical, QStringLiteral("manual"), nowMs);
++    disconnectBluezProfiles(canonical, gen);
++    sendSwitchPacket(QStringLiteral("release"), canonical, QStringLiteral("manual"), wallMs);
+     Q_EMIT headsetOwnerChanged(canonical, QStringLiteral("remote"), QStringLiteral("manual"));
+     return true;
+ }
+@@ -167,33 +236,34 @@ void BtAudioSwitchPlugin::receivePacket(const NetworkPacket &np)
+         return;
+     }
+ 
+-    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
++    const qint64 monoMs = monotonicNowMs();
++    const qint64 wallMs = QDateTime::currentMSecsSinceEpoch();
+     const QString reasonWire = BtAudioSwitch::reasonToString(reason);
+ 
+     if (action == QLatin1String("claim")) {
+         const BtAudioSwitch::TransitionDecision decision =
+-            m_coordinator.evaluateTransition(mac, BtAudioSwitch::Owner::Remote, reason, nowMs);
++            m_coordinator.evaluateTransition(mac, BtAudioSwitch::Owner::Remote, reason, monoMs);
+         if (!decision.accepted) {
+             qCDebug(KDECONNECT_PLUGIN_BTAUDIOSWITCH) << "Remote claim ignored for" << mac << decision.rejectReason;
+             return;
+         }
+-        nextTransitionGeneration(mac);
++        const quint64 gen = nextTransitionGeneration(mac);
+         clearPendingSinkForMac(mac);
+-        disconnectBluezProfiles(mac);
+-        sendSwitchPacket(QStringLiteral("status"), mac, reasonWire, nowMs);
++        disconnectBluezProfiles(mac, gen);
++        sendSwitchPacket(QStringLiteral("status"), mac, reasonWire, wallMs);
+         Q_EMIT headsetOwnerChanged(mac, QStringLiteral("remote"), reasonWire);
+         return;
+     }
+ 
+     if (action == QLatin1String("release")) {
+         const BtAudioSwitch::TransitionDecision decision =
+-            m_coordinator.evaluateTransition(mac, BtAudioSwitch::Owner::Desktop, reason, nowMs);
++            m_coordinator.acceptRemoteRelease(mac, reason, monoMs);
+         if (!decision.accepted) {
+             return;
+         }
+         const quint64 gen = nextTransitionGeneration(mac);
+         QPointer<BtAudioSwitchPlugin> guard(this);
+-        QTimer::singleShot(BtAudioSwitch::kSinglePointYieldMs, this, [guard, mac, reasonWire, gen] {
++        QTimer::singleShot(decision.delayMs, this, [guard, mac, reasonWire, gen] {
+             if (!guard || guard->m_transitionGeneration.value(mac) != gen
+                 || guard->m_coordinator.ownerFor(mac) != BtAudioSwitch::Owner::Desktop
+                 || !guard->m_coordinator.isAllowed(mac)) {
+@@ -214,68 +284,72 @@ void BtAudioSwitchPlugin::sendSwitchPacket(const QString &action, const QString
+     sendPacket(np);
+ }
+ 
+-QString BtAudioSwitchPlugin::resolveBluezDevicePath(const QString &canonicalMac) const
++void BtAudioSwitchPlugin::resolveBluezDevicePathAsync(const QString &canonicalMac, const std::function<void(const QString &)> &callback)
+ {
+-    const QString configuredPath = BtAudioSwitch::bluezDevicePath(m_adapterPath, canonicalMac);
+-    if (configuredPath.isEmpty()) {
+-        return {};
+-    }
+-
+-    auto hasBluezDevice = [](const QString &path) -> bool {
+-        QDBusMessage propMsg = QDBusMessage::createMethodCall(
+-            QStringLiteral("org.bluez"),
+-            path,
+-            QStringLiteral("org.freedesktop.DBus.Properties"),
+-            QStringLiteral("Get"));
+-        propMsg << QStringLiteral("org.bluez.Device1") << QStringLiteral("Address");
+-        const QDBusMessage reply = QDBusConnection::systemBus().call(propMsg, QDBus::Block, 300);
+-        return reply.type() == QDBusMessage::ReplyMessage;
+-    };
+-
+-    if (hasBluezDevice(configuredPath)) {
+-        return configuredPath;
++    const QString fallbackPath = BtAudioSwitch::bluezDevicePath(m_adapterPath, canonicalMac);
++    if (fallbackPath.isEmpty()) {
++        callback(QString());
++        return;
+     }
+ 
+-    for (int idx = 0; idx < 8; ++idx) {
+-        const QString adapter = QStringLiteral("/org/bluez/hci%1").arg(idx);
+-        const QString candidate = BtAudioSwitch::bluezDevicePath(adapter, canonicalMac);
+-        if (candidate != configuredPath && hasBluezDevice(candidate)) {
+-            return candidate;
++    QDBusMessage msg = QDBusMessage::createMethodCall(
++        QStringLiteral("org.bluez"),
++        QStringLiteral("/"),
++        QStringLiteral("org.freedesktop.DBus.ObjectManager"),
++        QStringLiteral("GetManagedObjects"));
++    QDBusPendingCall call = QDBusConnection::systemBus().asyncCall(msg, 1500);
++    auto *watcher = new QDBusPendingCallWatcher(call, this);
++    QPointer<BtAudioSwitchPlugin> guard(this);
++    const QString adapterPath = m_adapterPath;
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [guard, watcher, canonicalMac, adapterPath, fallbackPath, callback]() {
++        const QDBusMessage reply = watcher->reply();
++        watcher->deleteLater();
++        if (!guard) {
++            return;
+         }
+-    }
+-    return configuredPath;
++        const QString found = extractBluezDevicePathForMac(reply, canonicalMac, adapterPath);
++        callback(found.isEmpty() ? fallbackPath : found);
++    });
+ }
+ 
+-void BtAudioSwitchPlugin::disconnectBluezProfiles(const QString &canonicalMac)
++void BtAudioSwitchPlugin::disconnectBluezProfiles(const QString &canonicalMac, quint64 transitionGen)
+ {
+-    const QString devPath = resolveBluezDevicePath(canonicalMac);
+-    if (devPath.isEmpty()) {
+-        return;
+-    }
+-    QDBusMessage discA2dp = QDBusMessage::createMethodCall(
+-        QStringLiteral("org.bluez"), devPath, QStringLiteral("org.bluez.Device1"), QStringLiteral("DisconnectProfile"));
+-    discA2dp << BtAudioSwitch::a2dpUuid();
+-    QDBusConnection::systemBus().asyncCall(discA2dp);
+-
+-    QDBusMessage discHfp = QDBusMessage::createMethodCall(
+-        QStringLiteral("org.bluez"), devPath, QStringLiteral("org.bluez.Device1"), QStringLiteral("DisconnectProfile"));
+-    discHfp << BtAudioSwitch::hfpUuid();
+-    QDBusConnection::systemBus().asyncCall(discHfp);
+-
+-    QDBusMessage discDev = QDBusMessage::createMethodCall(
+-        QStringLiteral("org.bluez"), devPath, QStringLiteral("org.bluez.Device1"), QStringLiteral("Disconnect"));
+-    QDBusConnection::systemBus().asyncCall(discDev);
++    QPointer<BtAudioSwitchPlugin> guard(this);
++    resolveBluezDevicePathAsync(canonicalMac, [guard, canonicalMac, transitionGen](const QString &devPath) {
++        if (!guard || devPath.isEmpty() || guard->m_transitionGeneration.value(canonicalMac) != transitionGen) {
++            return;
++        }
++        QDBusMessage discA2dp = QDBusMessage::createMethodCall(
++            QStringLiteral("org.bluez"), devPath, QStringLiteral("org.bluez.Device1"), QStringLiteral("DisconnectProfile"));
++        discA2dp << BtAudioSwitch::a2dpUuid();
++        QDBusConnection::systemBus().asyncCall(discA2dp);
++
++        QDBusMessage discHfp = QDBusMessage::createMethodCall(
++            QStringLiteral("org.bluez"), devPath, QStringLiteral("org.bluez.Device1"), QStringLiteral("DisconnectProfile"));
++        discHfp << BtAudioSwitch::hfpUuid();
++        QDBusConnection::systemBus().asyncCall(discHfp);
++
++        QDBusMessage discDev = QDBusMessage::createMethodCall(
++            QStringLiteral("org.bluez"), devPath, QStringLiteral("org.bluez.Device1"), QStringLiteral("Disconnect"));
++        QDBusConnection::systemBus().asyncCall(discDev);
++    });
+ }
+ 
+ void BtAudioSwitchPlugin::connectDesktopHeadset(const QString &canonicalMac, const QString &reason, quint64 transitionGen)
+ {
+-    const QString devPath = resolveBluezDevicePath(canonicalMac);
+-    if (!devPath.isEmpty()) {
++    selectPipeWireSinkForMac(canonicalMac, transitionGen);
++    QPointer<BtAudioSwitchPlugin> guard(this);
++    resolveBluezDevicePathAsync(canonicalMac, [guard, canonicalMac, transitionGen](const QString &devPath) {
++        if (!guard || devPath.isEmpty()
++            || guard->m_transitionGeneration.value(canonicalMac) != transitionGen
++            || guard->m_coordinator.ownerFor(canonicalMac) != BtAudioSwitch::Owner::Desktop
++            || !guard->m_coordinator.isAllowed(canonicalMac)) {
++            return;
++        }
+         QDBusMessage connMsg = QDBusMessage::createMethodCall(
+             QStringLiteral("org.bluez"), devPath, QStringLiteral("org.bluez.Device1"), QStringLiteral("Connect"));
+         QDBusConnection::systemBus().asyncCall(connMsg);
+-    }
+-    selectPipeWireSinkForMac(canonicalMac, transitionGen);
++    });
+     Q_EMIT headsetOwnerChanged(canonicalMac, QStringLiteral("desktop"), reason);
+ }
+ 
+@@ -288,7 +362,7 @@ bool BtAudioSwitchPlugin::selectPipeWireSinkForMac(const QString &canonicalMac,
+     }
+     if (!m_sinkSignalConnected) {
+         connect(ctx, &PulseAudioQt::Context::sinkAdded, this, [this] {
+-            tryApplyPendingSink();
++            tryApplyPendingSinks();
+         });
+         m_sinkSignalConnected = true;
+     }
+@@ -303,9 +377,11 @@ bool BtAudioSwitchPlugin::selectPipeWireSinkForMac(const QString &canonicalMac,
+         }
+     }
+ 
+-    m_pendingSinkMac = canonicalMac;
+-    m_pendingSinkGen = transitionGen;
+-    m_pendingSinkTimer->start(kPendingSinkTimeoutMs);
++    PendingSinkEntry entry;
++    entry.generation = transitionGen;
++    entry.expiresAtMs = monotonicNowMs() + kPendingSinkTimeoutMs;
++    m_pendingSinks.insert(canonicalMac, entry);
++    schedulePendingSinkTimer();
+     return false;
+ }
+ 
+@@ -318,31 +394,66 @@ quint64 BtAudioSwitchPlugin::nextTransitionGeneration(const QString &canonicalMa
+ 
+ void BtAudioSwitchPlugin::clearPendingSinkForMac(const QString &canonicalMac)
+ {
+-    if (m_pendingSinkMac == canonicalMac) {
+-        m_pendingSinkMac.clear();
+-        m_pendingSinkGen = 0;
+-        if (m_pendingSinkTimer) {
+-            m_pendingSinkTimer->stop();
+-        }
++    if (m_pendingSinks.remove(canonicalMac) > 0) {
++        schedulePendingSinkTimer();
+     }
+ }
+ 
+-void BtAudioSwitchPlugin::tryApplyPendingSink()
++void BtAudioSwitchPlugin::schedulePendingSinkTimer()
+ {
+-    if (m_pendingSinkMac.isEmpty()) {
++    if (!m_pendingSinkTimer) {
+         return;
+     }
+-    if (m_transitionGeneration.value(m_pendingSinkMac) != m_pendingSinkGen
+-        || m_coordinator.ownerFor(m_pendingSinkMac) != BtAudioSwitch::Owner::Desktop
+-        || !m_coordinator.isAllowed(m_pendingSinkMac)) {
+-        m_pendingSinkMac.clear();
+-        m_pendingSinkGen = 0;
++    if (m_pendingSinks.isEmpty()) {
++        m_pendingSinkTimer->stop();
++        return;
++    }
++    const qint64 nowMs = monotonicNowMs();
++    qint64 minRemainingMs = std::numeric_limits<qint64>::max();
++    for (auto it = m_pendingSinks.constBegin(); it != m_pendingSinks.constEnd(); ++it) {
++        const qint64 remaining = std::max<qint64>(1, it.value().expiresAtMs - nowMs);
++        if (remaining < minRemainingMs) {
++            minRemainingMs = remaining;
++        }
++    }
++    m_pendingSinkTimer->start(static_cast<int>(std::min<qint64>(minRemainingMs, kPendingSinkTimeoutMs)));
++}
++
++void BtAudioSwitchPlugin::tryApplyPendingSinks()
++{
++    if (m_pendingSinks.isEmpty()) {
+         if (m_pendingSinkTimer) {
+             m_pendingSinkTimer->stop();
+         }
+         return;
+     }
+-    selectPipeWireSinkForMac(m_pendingSinkMac, m_pendingSinkGen);
++
++    const qint64 nowMs = monotonicNowMs();
++    const QStringList pendingMacs = m_pendingSinks.keys();
++    for (const QString &mac : pendingMacs) {
++        const PendingSinkEntry entry = m_pendingSinks.value(mac);
++        if (nowMs >= entry.expiresAtMs
++            || m_transitionGeneration.value(mac) != entry.generation
++            || m_coordinator.ownerFor(mac) != BtAudioSwitch::Owner::Desktop
++            || !m_coordinator.isAllowed(mac)) {
++            m_pendingSinks.remove(mac);
++            continue;
++        }
++
++        const QString prefix = BtAudioSwitch::bluezSinkPrefix(mac);
++        PulseAudioQt::Context *ctx = PulseAudioQt::Context::instance();
++        if (ctx && ctx->isValid() && !prefix.isEmpty()) {
++            const auto sinks = ctx->sinks();
++            for (PulseAudioQt::Sink *sink : sinks) {
++                if (sink && sink->name().startsWith(prefix, Qt::CaseInsensitive)) {
++                    sink->setDefault(true);
++                    m_pendingSinks.remove(mac);
++                    break;
++                }
++            }
++        }
++    }
++    schedulePendingSinkTimer();
+ }
+ 
+ #include "btaudioswitchplugin.moc"
+diff --git a/plugins/bt_audio_switch/btaudioswitchplugin.h b/plugins/bt_audio_switch/btaudioswitchplugin.h
+index c2bc00e7931bd683b3fc39e84cd296e9503d88f9..f4afbd44704ece8609d704070dc60a9c640b5e98 100644
+--- a/plugins/bt_audio_switch/btaudioswitchplugin.h
++++ b/plugins/bt_audio_switch/btaudioswitchplugin.h
+@@ -6,10 +6,13 @@
+ 
+ #pragma once
+ 
++#include <QElapsedTimer>
+ #include <QHash>
+ #include <QString>
+ #include <QStringList>
+ 
++#include <functional>
++
+ #include <core/kdeconnectplugin.h>
+ 
+ #include "btaudioswitchlogic.h"
+@@ -43,19 +46,26 @@ private Q_SLOTS:
+     void onConfigChanged();
+ 
+ private:
++    struct PendingSinkEntry {
++        quint64 generation = 0;
++        qint64 expiresAtMs = 0;
++    };
++
++    qint64 monotonicNowMs() const;
+     void sendSwitchPacket(const QString &action, const QString &canonicalMac, const QString &reason, qint64 timestampMs);
+-    QString resolveBluezDevicePath(const QString &canonicalMac) const;
+-    void disconnectBluezProfiles(const QString &canonicalMac);
++    void resolveBluezDevicePathAsync(const QString &canonicalMac, const std::function<void(const QString &)> &callback);
++    void disconnectBluezProfiles(const QString &canonicalMac, quint64 transitionGen);
+     void connectDesktopHeadset(const QString &canonicalMac, const QString &reason, quint64 transitionGen);
+     bool selectPipeWireSinkForMac(const QString &canonicalMac, quint64 transitionGen);
+     quint64 nextTransitionGeneration(const QString &canonicalMac);
+     void clearPendingSinkForMac(const QString &canonicalMac);
+-    void tryApplyPendingSink();
++    void schedulePendingSinkTimer();
++    void tryApplyPendingSinks();
+ 
+     BtAudioSwitch::BtAudioCoordinator m_coordinator;
++    QElapsedTimer m_monotonicClock;
+     QHash<QString, quint64> m_transitionGeneration;
+-    QString m_pendingSinkMac;
+-    quint64 m_pendingSinkGen = 0;
++    QHash<QString, PendingSinkEntry> m_pendingSinks;
+     QTimer *m_pendingSinkTimer = nullptr;
+     bool m_sinkSignalConnected = false;
+     bool m_autoSwitch = true;
+diff --git a/plugins/bt_audio_switch/btaudioswitchtest.cpp b/plugins/bt_audio_switch/btaudioswitchtest.cpp
+index d1b84a07dd1db09fd099d6c3031495365937f3d9..ad4370a8dd2171c275a7b31108e0728c63aa63c6 100644
+--- a/plugins/bt_audio_switch/btaudioswitchtest.cpp
++++ b/plugins/bt_audio_switch/btaudioswitchtest.cpp
+@@ -110,6 +110,35 @@ private Q_SLOTS:
+         QVERIFY(reclaimed.accepted);
+         QCOMPARE(reclaimed.delayMs, BtAudioSwitch::kSinglePointYieldMs);
+     }
++
++    void testAcceptRemoteReleaseBypassesCooldown()
++    {
++        BtAudioSwitch::BtAudioCoordinator coord;
++        coord.setAllowlist({QStringLiteral("AA:BB:CC:DD:EE:FF")});
++
++        const auto remoteClaim = coord.evaluateTransition(
++            QStringLiteral("AA:BB:CC:DD:EE:FF"),
++            BtAudioSwitch::Owner::Remote,
++            BtAudioSwitch::SwitchReason::Call,
++            10000);
++        QVERIFY(remoteClaim.accepted);
++
++        // Remote explicit release inside 3000 ms cooldown must still succeed immediately.
++        const auto deniedNonAllowed = coord.acceptRemoteRelease(
++            QStringLiteral("11:22:33:44:55:66"),
++            BtAudioSwitch::SwitchReason::Manual,
++            10500);
++        QVERIFY(!deniedNonAllowed.accepted);
++        QCOMPARE(deniedNonAllowed.rejectReason, QStringLiteral("not_allowlisted"));
++
++        const auto acceptedRelease = coord.acceptRemoteRelease(
++            QStringLiteral("aa:bb:cc:dd:ee:ff"),
++            BtAudioSwitch::SwitchReason::Manual,
++            10500);
++        QVERIFY(acceptedRelease.accepted);
++        QCOMPARE(acceptedRelease.delayMs, BtAudioSwitch::kSinglePointYieldMs);
++        QCOMPARE(coord.ownerFor(QStringLiteral("AA:BB:CC:DD:EE:FF")), BtAudioSwitch::Owner::Desktop);
++    }
+ };
+ 
+ QTEST_MAIN(BtAudioSwitchTest)
+diff --git a/plugins/bt_audio_switch/kdeconnect_btaudioswitch.json.license b/plugins/bt_audio_switch/kdeconnect_btaudioswitch.json.license
+new file mode 100644
+index 0000000000000000000000000000000000000000..1c50499b0246e053a76597cf05661d0729bb2faa
+--- /dev/null
++++ b/plugins/bt_audio_switch/kdeconnect_btaudioswitch.json.license
+@@ -0,0 +1,2 @@
++SPDX-FileCopyrightText: 2026 Dmitriy Volkov <dennshield@duck.com>
++SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL

@@ -20,7 +20,7 @@ except ImportError:
     from reproduce_stack import verify_lockfile
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_EBUILD_VERSION = "27.03.70_p1"
+DEFAULT_EBUILD_VERSION = "27.03.70_p2"
 DEFAULT_REPO_NAME = "kdeconnect-continuity"
 
 EBUILD_VERSION_RE = re.compile(
@@ -110,6 +110,29 @@ def build_manifest_dist_line(distfile_path: Path, expected_name: str) -> str:
     return f"DIST {expected_name} {size} BLAKE2B {b2b.hexdigest()} SHA512 {s512.hexdigest()}"
 
 
+def render_gentoo_metadata_xml() -> str:
+    """Render Portage metadata.xml documenting local USE flags and maintainer."""
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE pkgmetadata SYSTEM "https://www.gentoo.org/dtd/metadata.dtd">\n'
+        "<!-- SPDX-FileCopyrightText: 2026 Dmitriy Volkov <dennshield@duck.com> -->\n"
+        "<!-- SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL -->\n"
+        "<pkgmetadata>\n"
+        "\t<maintainer type=\"person\">\n"
+        "\t\t<email>dennshield@duck.com</email>\n"
+        "\t\t<name>Dmitriy Volkov</name>\n"
+        "\t</maintainer>\n"
+        "\t<use>\n"
+        '\t\t<flag name="digitizer">Build the drawing tablet digitizer plugin using <pkg>dev-libs/libevdev</pkg> and udev rules</flag>\n'
+        '\t\t<flag name="telephony">Enable ModemManager telephony integration via <pkg>kde-frameworks/modemmanager-qt</pkg></flag>\n'
+        "\t</use>\n"
+        "\t<upstream>\n"
+        '\t\t<remote-id type="kde-invent">network/kdeconnect-kde</remote-id>\n'
+        "\t</upstream>\n"
+        "</pkgmetadata>\n"
+    )
+
+
 def render_gentoo_ebuild(upstream_url: str, base_sha: str, patch_relpaths: list[str]) -> str:
     """Render an EAPI 8 kde-misc/kdeconnect ebuild matching ::gentoo Qt6/KF6 atoms."""
     base_url = upstream_url.removesuffix(".git")
@@ -124,7 +147,7 @@ def render_gentoo_ebuild(upstream_url: str, base_sha: str, patch_relpaths: list[
         'ECM_TEST="forceoptional"\n'
         "KFMIN=6.3.0\n"
         "QTMIN=6.9.0\n"
-        "inherit ecm flag-o-matic kde.org xdg\n\n"
+        "inherit ecm flag-o-matic kde.org udev xdg\n\n"
         'DESCRIPTION="KDE Connect with 6-plugin Continuity Stack"\n'
         'HOMEPAGE="https://kdeconnect.kde.org/"\n'
         f'SRC_URI="{src_uri}"\n'
@@ -132,9 +155,10 @@ def render_gentoo_ebuild(upstream_url: str, base_sha: str, patch_relpaths: list[
         'LICENSE="GPL-2+"\n'
         'SLOT="6"\n'
         'KEYWORDS="amd64 ~arm64"\n'
-        'IUSE="bluetooth +pulseaudio telephony X"\n'
-        'REQUIRED_USE="pulseaudio"\n\n'
+        'IUSE="bluetooth +digitizer telephony X"\n\n'
+        'RESTRICT="test"\n\n'
         'COMMON_DEPEND="\n'
+        "\t>=dev-libs/kirigami-addons-0.11:6\n"
         "\t>=dev-libs/libei-1.6.0\n"
         "\tdev-libs/openssl:=\n"
         "\t>=dev-libs/wayland-1.15.0\n"
@@ -168,23 +192,23 @@ def render_gentoo_ebuild(upstream_url: str, base_sha: str, patch_relpaths: list[
         "\tmedia-libs/gstreamer:1.0\n"
         "\tmedia-libs/gst-plugins-base:1.0\n"
         "\tsys-apps/dbus\n"
+        "\tx11-libs/libxkbcommon\n"
         "\tbluetooth? (\n"
         "\t\t>=dev-qt/qtconnectivity-${QTMIN}:6[bluetooth]\n"
         "\t\tnet-wireless/bluez\n"
         "\t)\n"
+        "\tdigitizer? ( dev-libs/libevdev )\n"
         "\ttelephony? ( >=kde-frameworks/modemmanager-qt-${KFMIN}:6 )\n"
         "\tX? (\n"
         "\t\tx11-libs/libfakekey\n"
         "\t\tx11-libs/libX11\n"
         "\t\tx11-libs/libXtst\n"
-        "\t\tx11-libs/libxkbcommon\n"
         "\t)\n"
         '"\n'
         'DEPEND="${COMMON_DEPEND}\n'
         "\tdev-libs/wayland-protocols\n"
         '"\n'
         'RDEPEND="${COMMON_DEPEND}\n'
-        "\tdev-libs/kirigami-addons:6\n"
         "\t>=dev-qt/qt5compat-${QTMIN}:6[qml]\n"
         "\t>=dev-qt/qttools-${QTMIN}:6[qdbus]\n"
         "\t>=kde-frameworks/kdeclarative-${KFMIN}:6\n"
@@ -193,8 +217,10 @@ def render_gentoo_ebuild(upstream_url: str, base_sha: str, patch_relpaths: list[
         "\tmedia-libs/gst-plugins-bad:1.0\n"
         "\tmedia-libs/gst-plugins-good:1.0\n"
         "\tmedia-plugins/gst-plugins-libav:1.0\n"
-        "\t>=media-video/pipewire-1.0[gstreamer,sound-server]\n"
+        "\tmedia-plugins/gst-plugins-pulse:1.0\n"
+        "\t>=media-video/pipewire-1.0[gstreamer,sound-server,bluetooth?]\n"
         "\tnet-fs/sshfs\n"
+        "\tdigitizer? ( virtual/udev )\n"
         '"\n'
         'BDEPEND="\n'
         "\t>=dev-qt/qtbase-${QTMIN}:6[wayland]\n"
@@ -207,6 +233,7 @@ def render_gentoo_ebuild(upstream_url: str, base_sha: str, patch_relpaths: list[
         ")\n\n"
         "src_prepare() {\n"
         "\tecm_src_prepare\n"
+        "\tuse digitizer || cmake_comment_add_subdirectory -f plugins digitizer\n"
         "\tuse X || cmake_comment_add_subdirectory -f plugins shareinputdevices\n"
         "}\n\n"
         "src_configure() {\n"
@@ -219,6 +246,14 @@ def render_gentoo_ebuild(upstream_url: str, base_sha: str, patch_relpaths: list[
         "\t\t-DWITH_X11=$(usex X)\n"
         "\t)\n"
         "\tecm_src_configure\n"
+        "}\n\n"
+        "pkg_postinst() {\n"
+        "\txdg_pkg_postinst\n"
+        "\tuse digitizer && udev_reload\n"
+        "}\n\n"
+        "pkg_postrm() {\n"
+        "\txdg_pkg_postrm\n"
+        "\tuse digitizer && udev_reload\n"
         "}\n"
     )
 
@@ -273,6 +308,7 @@ def emit_gentoo_overlay(
     resolved_out = output_dir.resolve()
     pkg_dir = resolved_out / "kde-misc" / "kdeconnect"
     ebuild_path = pkg_dir / f"kdeconnect-{ebuild_version}.ebuild"
+    metadata_path = pkg_dir / "metadata.xml"
     manifest_path = pkg_dir / "Manifest"
     src_uri = f"{upstream_url.removesuffix('.git')}/-/archive/{base_sha}/{distfile_name}"
 
@@ -323,6 +359,10 @@ def emit_gentoo_overlay(
         )
         ebuild_path.chmod(0o644)
 
+        _ensure_not_symlink(metadata_path, "metadata.xml")
+        metadata_path.write_text(render_gentoo_metadata_xml(), encoding="utf-8")
+        metadata_path.chmod(0o644)
+
         _ensure_not_symlink(manifest_path, "Manifest")
         if manifest_line is not None:
             manifest_path.write_text(manifest_line + "\n", encoding="utf-8")
@@ -337,6 +377,7 @@ def emit_gentoo_overlay(
         "src_uri": src_uri,
         "output_dir": str(resolved_out),
         "ebuild_path": str(ebuild_path),
+        "metadata_path": str(metadata_path),
         "patch_count": len(staged_patches),
         "patches": patch_relpaths,
         "manifest_path": str(manifest_path) if manifest_line is not None else None,

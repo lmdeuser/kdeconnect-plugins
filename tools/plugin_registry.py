@@ -210,8 +210,12 @@ def build_runtime_check_script(entries: list[PluginSpec]) -> str:
                 gst_elements.append(elem)
 
     if gst_elements:
-        quoted_elems = " ".join(shlex.quote(elem) for elem in gst_elements)
-        lines.append(f"gst-inspect-1.0 {quoted_elems} >/dev/null")
+        for elem in gst_elements:
+            q_elem = shlex.quote(elem)
+            lines.append(
+                f'gst-inspect-1.0 --exists {q_elem} >/dev/null || '
+                f'{{ echo "ERROR: missing GStreamer element: {elem}" >&2; exit 1; }}'
+            )
 
     return "\n".join(lines)
 

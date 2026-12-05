@@ -14,7 +14,15 @@ Every plugin developed under `lmdeuser/kdeconnect-plugins` moves sequentially th
 | Android Upstream | External `kdeconnect-android` checkout (`work/<plugin_id>`) | Independent upstream Kotlin/Android branches; ephemeral `work/continuity-stack` for APK testing | Android plugin code, manifest/permissions, unit tests, REUSE headers |
 | OBS Staging | `home:dwolfF:kdeconnect:staging` (`xUbuntu_26.04`, `x86_64`) | Synthesized `obs/kdeconnect-staging` build, `ctest`, `lintian`, `sourceaccess=disable`, publish disabled | Rebased active `work/<plugin_id>` stack + Debian/OBS overlay |
 | OBS Stable | `home:dwolfF:kdeconnect` (`xUbuntu_26.04`, `x86_64`) | Public APT distribution of verified packages | Promoted staging binaries only |
-| Gentoo Portage Overlay | `gentoo/` + `tools/gentoo_packaging.py` | Reproducible EAPI 8 `kdeconnect-continuity` overlay emission (`Wayland`, Qt 6 / KF6) | `metadata/layout.conf`, `profiles/`, generated `kde-misc/kdeconnect` ebuild, staged patches, optional `Manifest` |
+| Gentoo Portage Overlay | `gentoo/` + `tools/gentoo_packaging.py` | Reproducible EAPI 8 `kdeconnect-continuity` overlay emission (`systemd`, `amd64`/`~arm64`, Wayland, Qt 6 / KF6) | `metadata/layout.conf`, `profiles/`, generated `kde-misc/kdeconnect` ebuild + `metadata.xml`, staged patches, optional `Manifest` |
+
+## Supported Platform and Desktop Matrix
+
+- **Target Operating Systems:** Ubuntu 26.04 LTS (`x86_64`) and Gentoo Linux `systemd` (`amd64`, `~arm64`).
+- **Tier 1 (blocking Gate 4):** KDE Plasma 6 on Wayland (Plasmoid, `kdeconnect-app`, KCM QML settings, KWin Scripting clamping, Klipper secret hint).
+- **Tier 2 (blocking Gate 4):** Ubuntu GNOME on Wayland (`kdeconnect-indicator` tray actions, `kdeconnect-app`, KCM settings, Wayland fallbacks without KWin).
+- **Best-effort (non-blocking):** X11 sessions and wlroots compositors.
+- **`systemd` daemon lifecycle:** Preserves upstream `kdeconnectd` XDG autostart + D-Bus activation; Gate 4 audits user session cgroups and `journalctl --user` logs.
 
 ## Gate Sequence
 
@@ -44,14 +52,13 @@ Apply `/code-complete` construction, scientific debugging, and verification disc
    - Synthesize active `work/<plugin_id>` branches cleanly onto `obs/kdeconnect-staging`, apply the packaging overlay (`obs/` and `debian/`), and upload to `home:dwolfF:kdeconnect:staging`.
    - Confirm staging status is `succeeded`, `ctest` executed > 0 tests with 0 failures, and `lintian` reported 0 errors.
 4. **Gate 3 -- Artifact Inspection and Promotion Gate**:
-   - Inspect staged `.deb` file paths and ELF dependencies dynamically generated from `plugins.toml` (`tools/plugin_registry.py deb-checks` inside `tools/verify-deb.sh`).
-   - For Gentoo Linux (Portage EAPI 8, Wayland) targets, emit and verify the overlay via `tools/reproduce_stack.py checkout --emit-gentoo-overlay` (or `tools/gentoo_packaging.py`) and verify installed runtime binaries, plugins, QML files, and GStreamer elements via `tools/plugin_registry.py gentoo-checks`.
-   - Run isolated Rootless Docker install/uninstall/reinstall verification without network access.
-   - Evaluate `evaluate_package_promotion_readiness(...)` / `evaluate_promotion_readiness(...)` before any promotion to `home:dwolfF:kdeconnect`.
+   - **Ubuntu 26.04 contour:** Inspect staged `.deb` file paths, `Depends` headers, and ELF/GStreamer dependencies dynamically generated from `plugins.toml` (`tools/plugin_registry.py deb-checks` inside `tools/verify-deb.sh`). Run isolated Rootless Docker install -> check -> purge -> reinstall -> check -> purge verification without network access, and evaluate `evaluate_package_promotion_readiness(...)` / `evaluate_promotion_readiness(...)` (including `expected_srcmd5` TOCTOU lock) before promoting to `home:dwolfF:kdeconnect`.
+   - **Gentoo Systemd contour:** Emit the overlay via `tools/reproduce_stack.py checkout --emit-gentoo-overlay` (or `tools/gentoo_packaging.py`), verify ebuild syntax (`bash -n`), `metadata.xml` schema, and `pkgcheck scan` (when available), and verify installed runtime binaries, plugins, QML files, and per-element `gst-inspect-1.0` probes via `tools/plugin_registry.py gentoo-checks`.
 5. **Gate 4 -- Virtual-First Acceptance, Post-Release Bug Hunt, and Live Hardware Matrix** (`.agents/skills/live-acceptance-matrix/SKILL.md`):
    - **Gate 4a -- Virtual Environment Acceptance and Post-Release Bug Hunt (Mandatory Before Hardware)**:
      - Synthesize active Android branches onto `work/continuity-stack` via `tools/synthesize_android_stack.py` without mutating individual `work/<plugin_id>` branches, and run resource-bounded Gradle + `apksigner verify`.
-     - Install the exact released OBS `.deb` inside a snapshotted Ubuntu 26.04 LTS libvirt/QEMU VM and the synthesized `.apk` onto an Android Virtual Device (AVD, API 35+), pair over LAN/IP, and execute all virtual-capable acceptance scenarios.
+     - **Ubuntu 26.04 (Tier 1 Plasma 6 Wayland & Tier 2 GNOME Wayland):** Install the exact released OBS `.deb` inside a snapshotted Ubuntu 26.04 LTS libvirt/QEMU VM and the synthesized `.apk` onto an Android Virtual Device (AVD, API 35+), pair over LAN/IP, and execute all virtual-capable acceptance scenarios.
+     - **Gentoo Systemd (Tier 1 Plasma 6 Wayland):** Build/install from the verified `kdeconnect-continuity` overlay on a Gentoo `systemd` test host/VM, run `tools/plugin_registry.py gentoo-checks`, audit `journalctl --user` and `systemd-cgls --user-unit`, and pair with AVD/device over LAN/IP.
      - Run a mandatory post-release bug-hunting pass (`bug-analysis-review` + `/code-complete` verification): static diff review for null/none dereferences, resource/handle leaks, concurrency/reconnect races, and boundary/malformed inputs, plus runtime inspection of VM `journalctl`/stderr/PipeWire and AVD `logcat` across negative paths. Any confirmed defect must be fixed at root cause with a regression test, rebuilt through OBS/Gradle, and re-verified in VM + AVD before authorizing physical hardware.
    - **Gate 4b -- Authorized Real-Hardware Verification**:
      - Run only after Gate 4a passes with zero open release-blocking defects and with explicit user authorization.

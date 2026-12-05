@@ -4,204 +4,259 @@
     "desktop": {
       "upstream_url": "https://invent.kde.org/network/kdeconnect-kde.git",
       "base_sha": "27568643beb5395d2fbb81416a32b18bb5a33c13",
-      "expected_tree_sha": "ad3888ee36e167c665f5e7975bab353f0b82e424",
-      "expected_head_sha": "264c5e8918564f00f567d8c068bed34348deb2b9",
+      "expected_tree_sha": "fa6c26d5dfef3ddc8caf644bfd9067b0fb8c0222",
+      "expected_head_sha": "2552dbe2a1b66f92e52cc75aa09d19f0bd206c65",
       "plugins": [
         {
           "id": "screenstream",
           "branch": "work/screenstream",
-          "expected_tree_sha": "e61ce9cf9f2bf6539081fd3d70a3bed3e46e0913",
-          "expected_head_sha": "f3d3cd1af27996cd01eabfd8d4fd51c7ee0a7dc6",
+          "expected_tree_sha": "9faf39a40a9ca110210c564eeb89985caf75e44a",
+          "expected_head_sha": "8cd4ba8e2b9e71a35f4955befcd020db1f15cb88",
           "patches": [
             {
               "path": "patches/desktop/screenstream/0001-Add-screenstream-plugin-and-Wayland-viewer-helper.patch",
-              "sha256": "e492f92879df97e07e38798143775084f1943f3ebc95736eb99165f0eb83affc",
+              "sha256": "bed1be1829d35a231d7094791cebec56951590627f064fede9baf78e294e70c1",
               "bytes": 123768
             },
             {
               "path": "patches/desktop/screenstream/0002-feat-screenstream-add-Wake-Screen-action-and-fix-vie.patch",
-              "sha256": "ebbf793c20c0a707be261e39d52373dca38b2b710fd57bd3bf187701bd78e560",
+              "sha256": "18cf6dad245f5bf6adc706de9d56d64064381e76b415c3539bdcbac5e004629a",
               "bytes": 15284
             },
             {
               "path": "patches/desktop/screenstream/0003-feat-screenstream-support-stationary-left-button-lon.patch",
-              "sha256": "0122f91b1fbc5b0d6da128281f446b79a68a17aca134a6a4cd6380d66fb0161b",
+              "sha256": "134e4050ad8622a02143ba59537b56a344a3aa8d158fe8013fdb6971bbdd46eb",
               "bytes": 6279
             },
             {
               "path": "patches/desktop/screenstream/0004-screenstream-forward-viewer-logs-and-repeat-H.264-SP.patch",
-              "sha256": "bd4cf8699d0cdcca5f21d97cefb3d58deb3aa595b464a82a2f83255f29f53a5b",
+              "sha256": "4d4371fc285f3f99705bb783671c1123cc2de7a211e708a968cd5d3ae1e712f2",
               "bytes": 1572
             },
             {
               "path": "patches/desktop/screenstream/0005-screenstream-add-Drag-Drop-file-share-and-Open-on-Ph.patch",
-              "sha256": "56ff84b4757a6500ab5cd252ff34bec95d1d0fe8d21c2ae7ddf674adbdb2ca01",
+              "sha256": "6ac2a9f020880b5a59459c28370da484c647c30a3b51c17b9f4923a1e29ce2c5",
               "bytes": 9189
             },
             {
               "path": "patches/desktop/screenstream/0006-screenstream-fix-geometry-scaling-D-Bus-deadlock-Gst.patch",
-              "sha256": "177f009bbbc70fb8d755842467c5b6e925e4da52d4c27dd36ec8608797668d2b",
+              "sha256": "e186d3801445c6872dbab3e5c26ed93a63485a276f4a23b919322edb4c789eea",
               "bytes": 29403
             },
             {
               "path": "patches/desktop/screenstream/0007-screenstream-clamp-viewer-window-within-monitor-boun.patch",
-              "sha256": "b6158140a0e3cbf3eb5467065af33a7485e8778f7ab7f74795b3deeee54c8b37",
+              "sha256": "ced0b3c7edf07c8ca549194c5c9ab054b86b4a8494d5ffc77836537fee7477be",
               "bytes": 20161
             },
             {
               "path": "patches/desktop/screenstream/0008-screenstream-add-mutually-exclusive-screencast-Bluet.patch",
-              "sha256": "9068a4eff10830721fb2dd1dda916f05310b285df5c98bee16169adb322d8ab9",
+              "sha256": "a3868f1331e474c1f03602f728c5204f3597f6c9c07fd20ae94072cf10f022dc",
               "bytes": 21020
             },
             {
               "path": "patches/desktop/screenstream/0009-screenstream-support-48-kHz-stereo-audio-sample-PTS-.patch",
-              "sha256": "39f5c3c86898d8ea0f3c1d1dd6067829f38151bff996436fb22515a22d0fc850",
+              "sha256": "cb07adc73cfed3bb117fcf13466cd8bc2683fe36155946713466b9d645132133",
               "bytes": 36161
             },
             {
               "path": "patches/desktop/screenstream/0010-screenstream-auto-suspend-A2DP-and-enable-HFP-gatewa.patch",
-              "sha256": "7473684e4dfbc07ac18c9e6c4709e2910d1c05ae4620799415fce54535dd9316",
+              "sha256": "4176e0f8977deddf26148c7d7d5ca2d5e151da76f6de9b02b529974e18f3a432",
               "bytes": 12996
             },
             {
               "path": "patches/desktop/screenstream/0011-screenstream-keep-phone-A2DP-connected-and-mute-PC-l.patch",
-              "sha256": "a93ad10452ad7dd7a53e81359303d052e47b7ed2abb6fca031b3443d1c387f63",
+              "sha256": "a92a8f2c087888d5f6a43c4c39da22b394068f2fcdf574769a78b3146e17aa63",
               "bytes": 8044
             },
             {
               "path": "patches/desktop/screenstream/0012-screenstream-add-Plasma-plasmoid-quick-toggle-and-me.patch",
-              "sha256": "f2cf6f2e664fcb565c2e9b6d55ac357a577cef0fdb1b1fa51649161f3539aa36",
+              "sha256": "97ede4f627352695f96bd3c43d7be89d8609ebc45a8f8df05d1ba64a7a74c8a0",
               "bytes": 5490
+            },
+            {
+              "path": "patches/desktop/screenstream/0013-screenstream-fix-self-D-Bus-deadlock-async-BlueZ-pac.patch",
+              "sha256": "9462299e7b8338dd0ebb06ffab8b999a79d71833385d147aae6815c0abd8a9e1",
+              "bytes": 38500
+            },
+            {
+              "path": "patches/desktop/screenstream/0014-screenstream-add-indicator-menu-actions-and-fix-plas.patch",
+              "sha256": "8a60f1f319500b7f7799651e6cd7623ac7494865f375862e965a3443c81bd185",
+              "bytes": 5869
             }
           ]
         },
         {
           "id": "clipboard_images",
           "branch": "work/clipboard_images",
-          "expected_tree_sha": "886425106cd464a1e34b83aa5955fd50bf543f76",
-          "expected_head_sha": "366c020262af847065acf981d29c78a51a187e1a",
+          "expected_tree_sha": "582a9a41f5002d3fc8948caf19892b2058663a66",
+          "expected_head_sha": "21a4acc5c7a76c8ae6d19c00af158cb3145c2732",
           "patches": [
             {
               "path": "patches/desktop/clipboard_images/0001-clipboard-expose-local-image-files-as-QImage-clipboa.patch",
-              "sha256": "29357070e31340a077b6bf31b84a401c0c8a1be3c4b56d92ddbcf94a6f509978",
-              "bytes": 994
+              "sha256": "ea86d70386e8ddba35a465411c12382822f86e353a85bedf956f69900f06515f",
+              "bytes": 999
+            },
+            {
+              "path": "patches/desktop/clipboard_images/0002-clipboard_images-bound-incoming-file-payload-size-an.patch",
+              "sha256": "4c825c246006e510ce26477038cee55ccb46b98302044a76835ebaba059dbd35",
+              "bytes": 3412
             }
           ]
         },
         {
           "id": "otp_autofill",
           "branch": "work/otp_autofill",
-          "expected_tree_sha": "977a69005e3e14b52f545c6ee0f363ae76fdc385",
-          "expected_head_sha": "449e555f3bc2b92eaab18438e6de0b369ca0d1c6",
+          "expected_tree_sha": "deac7713353762d023be260aaaef755be3d63b58",
+          "expected_head_sha": "7325713e195e0341fa511218dcf2b206ad03fb55",
           "patches": [
             {
               "path": "patches/desktop/otp_autofill/0001-notifications-auto-copy-incoming-OTP-codes-with-secr.patch",
-              "sha256": "e64f441d376b701ecf58d2c0e3079e1289dafd65134f7ab0ff6dc48d828b7fea",
+              "sha256": "24c650baee04951aea99e7e90279b099256e4c5b0067c0902b0b0098bf6e1437",
               "bytes": 19639
             },
             {
               "path": "patches/desktop/otp_autofill/0002-otp_autofill-skip-shortcode-titles-and-extract-lates.patch",
-              "sha256": "7b6db7d2d81649f5488f647839e5be375888611e6033c037258b4233834896ad",
+              "sha256": "0f474f9956e005c8317a658378f17227cfb15de1e70f5f1d93c99b6665365a74",
               "bytes": 8247
             },
             {
               "path": "patches/desktop/otp_autofill/0003-notifications-fall-back-to-fresh-inbox-SMS-packets-f.patch",
-              "sha256": "ef2fd571ee02c9c9e5c00dd326f422665f19bb73970f3eff0b5a700dd7f08a29",
+              "sha256": "e0661030703391ff74002fc82e0ab951e411bf65491f7439d2a5becd3ae7b440",
               "bytes": 10986
+            },
+            {
+              "path": "patches/desktop/otp_autofill/0004-otp_autofill-bind-clipboard-auto-clear-timer-to-app-.patch",
+              "sha256": "50d2d76789e54c00bd7b7eef13303403bb44aa5d7e940fead1e99e50cae7b6b0",
+              "bytes": 2674
+            },
+            {
+              "path": "patches/desktop/otp_autofill/0005-otp_autofill-add-KCM-QML-settings-page-for-autoCopyA.patch",
+              "sha256": "e189a53cbd65084fd1963de25eda331d56605f62b438c3d80358a33a72c05d54",
+              "bytes": 2534
             }
           ]
         },
         {
           "id": "continuity_camera",
           "branch": "work/continuity_camera",
-          "expected_tree_sha": "8345140c01d7631a261498e4a31a11a9a768f79f",
-          "expected_head_sha": "8ab684c82b3678c611754d98cb8126e9a2906623",
+          "expected_tree_sha": "c92788d591100c2ecd54d238a2611dad5117b74b",
+          "expected_head_sha": "be3baf8591b1473f04f93461311d109d7c3770d9",
           "patches": [
             {
               "path": "patches/desktop/continuity_camera/0001-plugins-add-continuity_camera-PipeWire-virtual-camer.patch",
-              "sha256": "d6d413b420daf05bae23482dac1e3188cdfd5b9e3f113813033e6cf5c48c6b03",
+              "sha256": "b8ca307d128cf0c704a2420cc6571362ac32b80f7165c4717f0c7980897ce601",
               "bytes": 55455
             },
             {
               "path": "patches/desktop/continuity_camera/0002-continuity_camera-fix-live-PTS-stall-capture-collisi.patch",
-              "sha256": "9b02d35302638207deddd1e3c256cfc44c9d949e344cc431e211cc03c85a270b",
+              "sha256": "16a7c0fe336ce7387b2fd18237f469abc82e9191ea91a4c55be8b3b7d5d819e0",
               "bytes": 17158
             },
             {
               "path": "patches/desktop/continuity_camera/0003-continuity_camera-pass-lvalue-NetworkPacket-to-sendP.patch",
-              "sha256": "82a9a98d29f8e174e762aa15c72d976d454d5871fd0c74cdfe8711847a8120ad",
+              "sha256": "c672fe5e4804de8b2d70f390f7a2277936cd425665776248dd9880c7364caea5",
               "bytes": 1134
             },
             {
               "path": "patches/desktop/continuity_camera/0004-continuity_camera-add-QML-D-Bus-webcam-controls-and-.patch",
-              "sha256": "cdd2c76ac4981b7628d65fb2be23eb44f7a760700ddee580410eb045a143825a",
+              "sha256": "5c5031a817a52bbb1bc5a1e9cfe316b73d426a13e1e6082a7865333696f83b51",
               "bytes": 20698
             },
             {
               "path": "patches/desktop/continuity_camera/0005-continuity_camera-add-PipeWire-audio-jitter-queue-sa.patch",
-              "sha256": "76ed425afa99793acc04d74b83ff0af84b606f16a31295106b4f1da83e1d73ef",
+              "sha256": "8f4b2da470fbeb4f324c3775f5d0572c0396c3d25cdabbd2bb9ec9b116b0aa99",
               "bytes": 8490
             },
             {
               "path": "patches/desktop/continuity_camera/0006-continuity_camera-normalize-I420-30fps-PipeWire-caps.patch",
-              "sha256": "0cdf7d8021ea4f12a65ec815017f88eb695d332a5431ca23dcd73e8099bab5bb",
+              "sha256": "90adf08f9f42e6f79c8534eaa685c74e5a33c693ed988465a880bc7169e92f29",
               "bytes": 11311
             },
             {
               "path": "patches/desktop/continuity_camera/0007-continuity_camera-add-Plasma-plasmoid-webcam-and-sca.patch",
-              "sha256": "678d79e08112b627bfb80f45c5fe4c81ce129d60280122fb96da37897ad573ce",
+              "sha256": "e265d3caead6332c143c2ad857a57369a38ee882c62b6e70ad05178975e96972",
               "bytes": 4635
+            },
+            {
+              "path": "patches/desktop/continuity_camera/0008-continuity_camera-isolate-opt-in-v4l2loopback-drain-.patch",
+              "sha256": "4a3219a4726b93286a25bf1053f9acb12e262c0a182fe828fdbe90a31c2ffd2a",
+              "bytes": 33991
+            },
+            {
+              "path": "patches/desktop/continuity_camera/0009-continuity_camera-add-KCM-QML-config-indicator-actio.patch",
+              "sha256": "e6e312a3c6c597196b832d35610cb786734e453beb3bcc858ef40243868e94c3",
+              "bytes": 10870
             }
           ]
         },
         {
           "id": "remote_auth",
           "branch": "work/remote_auth",
-          "expected_tree_sha": "0bca5d2fd10de1b277bb43858294077e82a430e1",
-          "expected_head_sha": "1823dae2e46d04640f3fd933316d3174902a6abc",
+          "expected_tree_sha": "1d9c09dd4e5f47aee160fc5446de4697b1576dbb",
+          "expected_head_sha": "1a6243e4ec3e61b285b76ab93c995d34852e7096",
           "patches": [
             {
               "path": "patches/desktop/remote_auth/0001-plugins-add-remote_auth-biometric-confirmation-and-s.patch",
-              "sha256": "62dac221ac75e96fc1374c7d2eccc5d84e4e7bad69b2b4c8cb3822ad4eed5c76",
+              "sha256": "d5b0593171853045b4b850035a9a3b6d0d1b7bdc1e7d4b64bc8cc3961adbb0bf",
               "bytes": 23752
             },
             {
               "path": "patches/desktop/remote_auth/0002-remote_auth-use-monotonic-clock-cancel-failed-sends-.patch",
-              "sha256": "595abb579d890ea6c806ab4e0efcf404d4bee2aaeb04d7acc94dcd3c896ee86c",
+              "sha256": "939f82cd4d437810ceeb71db7d29c5eea7bb307e55cae6861a5655e2edc44d96",
               "bytes": 10649
+            },
+            {
+              "path": "patches/desktop/remote_auth/0003-remote_auth-verify-ECDSA-P-256-signatures-with-key-p.patch",
+              "sha256": "c2363728f49a0a761e6943a1a2a982db52c186bfbe6ba1c82331c706e78413bb",
+              "bytes": 47919
+            },
+            {
+              "path": "patches/desktop/remote_auth/0004-remote_auth-fix-FromBase64Result-member-access-in-lo.patch",
+              "sha256": "65bab331cf3b90639d41052325f5e7e1f70b865b1bae7b405709ca072368fd91",
+              "bytes": 1005
             }
           ]
         },
         {
           "id": "bt_audio_switch",
           "branch": "work/bt_audio_switch",
-          "expected_tree_sha": "af954fcb6bb6df889eba1c66c6c60de687b348a9",
-          "expected_head_sha": "88e6b439c2ef32eb1af1a51908345d013ee2c42f",
+          "expected_tree_sha": "e110b931ba9171173c6263f5f41b37521c193423",
+          "expected_head_sha": "915ba20c362a545a53e2f329d54a351502ffaeea",
           "patches": [
             {
               "path": "patches/desktop/bt_audio_switch/0001-plugins-add-bt_audio_switch-headset-handoff-plugin.patch",
-              "sha256": "200cd8714df6b93c88251ca8f056c205785a80fe910e2dc70db7333f021a9a5c",
+              "sha256": "67917ed4235af5bd500341d54aacb195daf7e942d9fc59a506f8249b6728d853",
               "bytes": 26100
             },
             {
               "path": "patches/desktop/bt_audio_switch/0002-bt_audio_switch-fix-stale-claim-timer-async-sink-sel.patch",
-              "sha256": "5b5449cb6aae213fdc582080d51cec31f1ef4e347978f72dbe8b903f66f666db",
+              "sha256": "005a9c93cfa55ab2dfc86aac96de06f4204fb2573d2874775c5c4fb6da20b62c",
               "bytes": 16359
             },
             {
               "path": "patches/desktop/bt_audio_switch/0003-bt_audio_switch-call-Device1.Disconnect-after-Discon.patch",
-              "sha256": "61561147dd04703dc61f3bb7d8b7e752ef216bafadc41d93759e5498d585976a",
+              "sha256": "7cb44d3aab37a0c929221badb95dd3fbf01e8746f8612c49eec6fc1544615b39",
               "bytes": 1260
             },
             {
               "path": "patches/desktop/bt_audio_switch/0004-bt_audio_switch-auto-resolve-BlueZ-device-path-acros.patch",
-              "sha256": "a17c4639e0861771ef70b841c46f63fe11372f362d83f483b00ff10a57602115",
+              "sha256": "f0d14911e2aa4afb880ce5a68c86422958acfbaf4faa4bc157f66ea75c6c6df6",
               "bytes": 3629
             },
             {
               "path": "patches/desktop/bt_audio_switch/0005-bt_audio_switch-add-QML-D-Bus-wrapper-and-Plasma-pla.patch",
-              "sha256": "1a7c5d954733605ffec4cf81a6ffe216c61b17d41d4f9042eabbd436c3d79a33",
+              "sha256": "df1c2bab729c3720d1048bfea0bbaa5cb0dbf862b3be485f540be1bed1d3b6f7",
               "bytes": 10199
+            },
+            {
+              "path": "patches/desktop/bt_audio_switch/0006-bt_audio_switch-async-BlueZ-resolution-accept-remote.patch",
+              "sha256": "a31ec242c0dde1ccc6f6dfb78028ee5c3213264a2fc80082b08021fe76733457",
+              "bytes": 26050
+            },
+            {
+              "path": "patches/desktop/bt_audio_switch/0007-bt_audio_switch-add-KCM-QML-config-indicator-and-Dev.patch",
+              "sha256": "4bd1af3e6573fd8d2edc7d679754922c4d91214ce9f81ec2dd9c6c8845a0ae40",
+              "bytes": 20118
             }
           ]
         }
@@ -210,154 +265,184 @@
     "android": {
       "upstream_url": "https://invent.kde.org/network/kdeconnect-android.git",
       "base_sha": "6a6f7cd6cf7b3d576f653b3cfeba6eaad438faaa",
-      "expected_tree_sha": "58b07ee8385870f418d751ebf101baa9fdd97da9",
-      "expected_head_sha": "fe3c50b8d23a68424f081ce166a8df928ac281a5",
+      "expected_tree_sha": "ae5f747aa16341715803e72873717d310bf20bce",
+      "expected_head_sha": "47c6bf7b43d97f1defca59e7bb9561322d539cd5",
       "plugins": [
         {
           "id": "screenstream",
           "branch": "work/screenstream",
-          "expected_tree_sha": "548c03448b8aa1e517e359a193719d43f126c6e5",
-          "expected_head_sha": "e9b5278bdcbf088523039d6f31c39d6a1d9c0e8f",
+          "expected_tree_sha": "8d1d754e703327a9ffa59013d14ac868085dccc6",
+          "expected_head_sha": "971cf477fdf022b0062347cbcd9a6b2dac604de6",
           "patches": [
             {
               "path": "patches/android/screenstream/0001-feat-screenstream-add-Android-screen-and-playback-au.patch",
-              "sha256": "8e86bce4bb23c4ca06c3a8eb9c1838a29ee58ab53e08388072cdfd319e7c8ebc",
+              "sha256": "874347da6fcdfd7078505062f99b29c4a29b437cd1c12281ac3c05e068a1d306",
               "bytes": 112743
             },
             {
               "path": "patches/android/screenstream/0002-feat-screenstream-add-wake-pulse-keep-screen-on-and-.patch",
-              "sha256": "4178b058c74c237d321c60d41a33f38cf40b5e07ff5222c2a0af17c724f80244",
+              "sha256": "3115fb1eb82ac13be558e201b64bf1a9cb6201171c0c11aff57ed37eff438c00",
               "bytes": 18599
             },
             {
               "path": "patches/android/screenstream/0003-screenstream-recreate-H.264-encoder-on-wake-and-fix-.patch",
-              "sha256": "72eccd3f1e706f254b9dfbbd476bca84e7189ae99ba9e5b37d3039d8906d0708",
+              "sha256": "17972fb40a7b83c905976ccefa10d681541cce0a83a7a625ba804040edd66c87",
               "bytes": 18573
             },
             {
               "path": "patches/android/screenstream/0004-notifications-support-remote-open-action-for-Screen-.patch",
-              "sha256": "606db145cf6678bfa7dd7bbf093b0152ed6802814af8f3eb553bcf34e2c15783",
+              "sha256": "e6796e109e540261d93e1a363f91e832b90d7e0f1d31987f7861caca5d56384b",
               "bytes": 4458
             },
             {
               "path": "patches/android/screenstream/0005-screenstream-harden-consent-encoder-and-service-life.patch",
-              "sha256": "7501db7e5215ba46e8120af81fff77b135b06192316e4b5a4116cb6064cbfeab",
+              "sha256": "6b23ff738b36ff40fbc89eb1ffceba315fd198d7315b4d08bd2281abc3de14c2",
               "bytes": 44891
             },
             {
               "path": "patches/android/screenstream/0006-screenstream-add-live-audio-route-switching-and-Blue.patch",
-              "sha256": "b833d73d5942733acf4434d906a5905e8028e75d14b1c20f4c1328d173bfd9ea",
+              "sha256": "27f02c1f20763705bf8c3ad92f12f6c4a86a98e1c77cae2413dba113481024c8",
               "bytes": 20638
             },
             {
               "path": "patches/android/screenstream/0007-screenstream-switch-to-48-kHz-stereo-audio-priority-.patch",
-              "sha256": "8b4030034faaea4cf4a18a182e7854afa5fcc701987ee0088939df83bc9c1ed7",
+              "sha256": "a2e405312bd59a10ea8028c956c57c9f9607083af8c8b385bf8163805960a327",
               "bytes": 50700
             },
             {
               "path": "patches/android/screenstream/0008-screenstream-route-active-calls-to-Bluetooth-HFP-wit.patch",
-              "sha256": "4376128f1a13a4d0df55b0acefc3c0dcbb39e3da253a916e9e65f889b904285b",
+              "sha256": "ab19b5ef4c5967675c3fdaeb9402504f267a1f2b00441ca38f4f7bd61fa5d669",
               "bytes": 2851
+            },
+            {
+              "path": "patches/android/screenstream/0009-screenstream-clear-BT-call-routing-fix-service-teard.patch",
+              "sha256": "888c337e49e1f6634b76edb275a2052c3c9d525cb3a816a7bccb0982a03880d6",
+              "bytes": 17087
             }
           ]
         },
         {
           "id": "clipboard_images",
           "branch": "work/clipboard_images",
-          "expected_tree_sha": "ef53eb3b57b0dcc8de8e45b8e9484c701e3855b6",
-          "expected_head_sha": "e809f529c738d837a73a329aec6f3df17dcf9efa",
+          "expected_tree_sha": "b5d314504686d1345b84a9640a52d4170f834d2f",
+          "expected_head_sha": "3e87b1df14002d623cc777d915533c519fc932c0",
           "patches": [
             {
               "path": "patches/android/clipboard_images/0001-clipboard-add-bidirectional-clipboard-image-sync.patch",
-              "sha256": "fef8e53514b41a5136086904b6e6dfced43ebe6f010a2c25c635ccb3a97ed317",
+              "sha256": "92873b8995611042456ac64da340114026616049750cbeb544ac30fb933f8a45",
               "bytes": 23293
             },
             {
               "path": "patches/android/clipboard_images/0002-clipboard-validate-capability-and-format-support-pre.patch",
-              "sha256": "f71af48a926214db8000ee971bec8eb7b9d637364b7eb879bd3f36ea4c3dac2c",
+              "sha256": "17ceae16fa7d19d621ec5920dbc007a3c22a00d07a01f70cc6a17695c2464afa",
               "bytes": 9342
+            },
+            {
+              "path": "patches/android/clipboard_images/0003-clipboard_images-honor-sensitive-clip-flag-on-images.patch",
+              "sha256": "f6a2aa344f2a857b0b9f26765b85a90b55108306589ec3ddcfba6e3824b008f6",
+              "bytes": 8551
             }
           ]
         },
         {
           "id": "otp_autofill",
           "branch": "work/otp_autofill",
-          "expected_tree_sha": "35f9582f2940d2e0834034af5581f33bcab768b2",
-          "expected_head_sha": "e67963f933c952e90352728b2ebdcaef14138f62",
+          "expected_tree_sha": "f9b5a6bbfcc0db7a9ef03ce29298bb1cf99c17cd",
+          "expected_head_sha": "7cac474e2897266e645d554cf7ed1e34ba49af49",
           "patches": [
             {
               "path": "patches/android/otp_autofill/0001-sms-push-strictly-newer-inbox-messages-for-OTP-redac.patch",
-              "sha256": "6fab150fb7923df70baa26e74b8496cce9ce47dd044c76ae5c8fd0c8ba49412d",
-              "bytes": 9939
+              "sha256": "2285ad83159d634c2fa62f0cf29dddd7d8c3e6811077e1ae448819ef6c3c9e0b",
+              "bytes": 9943
+            },
+            {
+              "path": "patches/android/otp_autofill/0002-otp_autofill-initialize-SMS-baseline-before-observer.patch",
+              "sha256": "6a1bbf31f2951e64c7caafaf6e8260cc2dd2797133e327dce17d84361cd35357",
+              "bytes": 13901
             }
           ]
         },
         {
           "id": "continuity_camera",
           "branch": "work/continuity_camera",
-          "expected_tree_sha": "6d0af1e2cbe3f83d1a22764570f7ac78d7a80e6b",
-          "expected_head_sha": "77d0501e346a777e7169dbf86ef949734de86a50",
+          "expected_tree_sha": "216cdaebaed4060e404a3dc1cf740530eb0dc5e8",
+          "expected_head_sha": "b7e3c3c95c9559c833f8fe60208bf5a1f020e4fd",
           "patches": [
             {
               "path": "patches/android/continuity_camera/0001-plugins-add-ContinuityCamera-streaming-and-capture-p.patch",
-              "sha256": "d812f4bf0ff570614e4a49524696b3a55343f1010ec8790acdf316ce58e9ad4b",
+              "sha256": "96dd776d338edec92e916615c40f2bf2ad0db6b991187504a7d28c90f3ee49d5",
               "bytes": 65968
             },
             {
               "path": "patches/android/continuity_camera/0002-continuity_camera-fix-FGS-lifecycle-AudioRecord-stop.patch",
-              "sha256": "b119cc0024686be7d7e2d6bc8c53cdacbca4331952098210ecf492f8f041554a",
+              "sha256": "4a9e778c18299431e6bf6a771708c59d958f14e34a049e1a81d776e00405fc79",
               "bytes": 66628
             },
             {
               "path": "patches/android/continuity_camera/0003-continuity_camera-add-webcam-start-lens-switch-and-s.patch",
-              "sha256": "7a696a38ca73a858ce049b22457775d5312d7f33a00e5fc988f589875d4ea8a7",
+              "sha256": "2bf20c0af05a50221db5f470bf71ad7f18c557fc00adc2cdc641210a27faa5a3",
               "bytes": 7383
             },
             {
               "path": "patches/android/continuity_camera/0004-continuity_camera-use-MIC-audio-source-20ms-chunks-u.patch",
-              "sha256": "c13a18ab5fbbb18ba96e1c9f5f2521224fb8838bc8424686d8fdc48027ec85a3",
+              "sha256": "02934883974b0f0cc3067ebe2d2fb1197320b198fafbc0d219115f2c3ae430dc",
               "bytes": 10941
+            },
+            {
+              "path": "patches/android/continuity_camera/0005-continuity_camera-require-interactive-consent-fix-FG.patch",
+              "sha256": "ef90350f018adfd4a768d81d94c3012ac250563a9c0df51b29be7259b2e54cc0",
+              "bytes": 36274
             }
           ]
         },
         {
           "id": "remote_auth",
           "branch": "work/remote_auth",
-          "expected_tree_sha": "89b77ef9acafef7ac68c61e50e08a04bdcbeed5c",
-          "expected_head_sha": "3ad49199441766692d66d6b2ad5df1943dc33819",
+          "expected_tree_sha": "d42081449b80cd435d85d33cd275c65e165f6733",
+          "expected_head_sha": "9a11ef1908276790799fb1b53f513f2bf19c5481",
           "patches": [
             {
               "path": "patches/android/remote_auth/0001-plugins-add-RemoteAuth-biometric-prompt-plugin.patch",
-              "sha256": "342880f561bdd58fd3ffbbe49dbc14d0f998f01ae479b581021928566f62d05c",
+              "sha256": "2c9a0c429142765e955628f133e50fd8ea59c72cc789e94c7c2e8f279abad464",
               "bytes": 23956
             },
             {
               "path": "patches/android/remote_auth/0002-remoteauth-fix-challenge-deadline-tracking-lockscree.patch",
-              "sha256": "f13cb98d0eee55b3e9cd44a4412749db331446b213608bb2b5b2222e296d4ed0",
+              "sha256": "4c19d21c3222c25d1c58957d1a0de106281b79ff89be31e832dcdf6b455b6ade",
               "bytes": 13387
+            },
+            {
+              "path": "patches/android/remote_auth/0003-remote_auth-sign-challenges-via-AndroidKeyStore-ECDS.patch",
+              "sha256": "e758078e4cfb0ff9aabc017cffd6e29889647f961bb4a0759a4e1ad99a61df21",
+              "bytes": 26240
             }
           ]
         },
         {
           "id": "bt_audio_switch",
           "branch": "work/bt_audio_switch",
-          "expected_tree_sha": "26b44debe2ce2f3c9bdf0cf455c15beac580f874",
-          "expected_head_sha": "447486a31a7d474ba4745f78e71227904594ada6",
+          "expected_tree_sha": "811eb1dc34fc22fcc62a3f6e172fb45b8a88c4a8",
+          "expected_head_sha": "a2ee6bde12c86bfd13f3dc8e3760766d7c759b2b",
           "patches": [
             {
               "path": "patches/android/bt_audio_switch/0001-plugins-add-BtAudioSwitch-headset-handoff-plugin.patch",
-              "sha256": "4376f04ee9037d62b14c1722f53ec02c7d3dd81f8117fa17d26a180ff778018c",
+              "sha256": "4b4991f9214264b020652fb430153afc2c6780430ddf2ae53b9e4562de00041d",
               "bytes": 22171
             },
             {
               "path": "patches/android/bt_audio_switch/0002-btaudioswitch-add-settings-UI-filter-playback-events.patch",
-              "sha256": "dbeaa5dfbf005e679fd59d26d48746f13972753f2acb67ba9a3379304cf497cf",
+              "sha256": "e47a4c23f8eefa5da82bc7f0faf1242aa685af67096f13e41164d73fc690610e",
               "bytes": 17372
             },
             {
               "path": "patches/android/bt_audio_switch/0003-bt_audio_switch-defer-automatic-media-claims-while-s.patch",
-              "sha256": "e6cd47e5d664f1335753590787bae51874af99906306095a4d5a671db31f4e51",
+              "sha256": "fad2a7fe44c56c32d807b82ca6416a5bc6b0939453aace7b9a5d65b917c69f06",
               "bytes": 1926
+            },
+            {
+              "path": "patches/android/bt_audio_switch/0004-bt_audio_switch-honor-PID-scoped-arbiter-forceReleas.patch",
+              "sha256": "b7563b4c8156862dade01b2b0fef264b9567cdd97a4f48d4c669ec3148aec2da",
+              "bytes": 9897
             }
           ]
         }
