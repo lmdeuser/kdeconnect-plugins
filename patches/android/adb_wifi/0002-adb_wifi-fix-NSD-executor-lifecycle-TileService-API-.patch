@@ -1,0 +1,1567 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dmitriy Volkov <dennshield@duck.com>
+Date: Mon, 7 Dec 2026 16:36:38 +0500
+Subject: [PATCH 2/2] adb_wifi: fix NSD executor lifecycle, TileService API/BAL
+ guards, EADDRINUSE probe, and watchdog races
+
+
+diff --git a/src/main/AndroidManifest.xml b/src/main/AndroidManifest.xml
+index 0c5bce1b3cb4d70e325a0882d647b4c426b880c1..a247adf014bedf99f191291e332bca83afac96ad 100644
+--- a/src/main/AndroidManifest.xml
++++ b/src/main/AndroidManifest.xml
+@@ -471,6 +471,7 @@ SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted
+ 
+         <service
+             android:name="org.kde.kdeconnect.plugins.adbwifi.AdbWifiTileService"
++            android:enabled="@bool/adbwifi_tile_enabled"
+             android:icon="@drawable/ic_wifi"
+             android:exported="true"
+             android:label="@string/adbwifi_tile_label"
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/adbwifi/AdbWifiController.kt b/src/main/java/org/kde/kdeconnect/plugins/adbwifi/AdbWifiController.kt
+index 4121302449f4bc3a8f9c94c213c5135042e1ee0a..a8b0b3c7f26d2f7d89056a6c0d67c1b334cd2d7c 100644
+--- a/src/main/java/org/kde/kdeconnect/plugins/adbwifi/AdbWifiController.kt
++++ b/src/main/java/org/kde/kdeconnect/plugins/adbwifi/AdbWifiController.kt
+@@ -89,8 +89,8 @@ class AndroidAdbWifiSystemBridge(private val context: Context) : AdbWifiSystemBr
+         }
+     }
+ 
+-    override fun openWirelessDebuggingSettings(): Boolean {
+-        val intent = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).apply {
++    fun createWirelessDebuggingSettingsIntent(): Intent {
++        return Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).apply {
+             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+             putExtra(EXTRA_FRAGMENT_ARG_KEY, PREF_KEY_TOGGLE_ADB_WIRELESS)
+             putExtra(
+@@ -98,8 +98,11 @@ class AndroidAdbWifiSystemBridge(private val context: Context) : AdbWifiSystemBr
+                 Bundle().apply { putString(EXTRA_FRAGMENT_ARG_KEY, PREF_KEY_TOGGLE_ADB_WIRELESS) },
+             )
+         }
++    }
++
++    override fun openWirelessDebuggingSettings(): Boolean {
+         return try {
+-            context.startActivity(intent)
++            context.startActivity(createWirelessDebuggingSettingsIntent())
+             true
+         } catch (e: RuntimeException) {
+             Log.w(TAG, "Unable to launch Developer Options", e)
+@@ -126,6 +129,10 @@ class AdbWifiSessionCoordinator(
+     private val bridge: AdbWifiSystemBridge,
+     private val clockMs: () -> Long = { System.currentTimeMillis() },
+ ) {
++    companion object {
++        const val BSSID_TRUST_WAIT_TIMEOUT_MS = 35_000L
++    }
++
+     var state: String = AdbWifiProtocol.STATE_INACTIVE
+         private set
+     var activePort: Int = 0
+@@ -135,13 +142,22 @@ class AdbWifiSessionCoordinator(
+     var managedSessionActive: Boolean = false
+         private set
+     private var enablingStartedAtMs: Long = 0L
++    private var bssidWaitStartedAtMs: Long = 0L
+     private var lastErrorCode: String = ""
+ 
+     fun syncFromSystem(discoveredPort: Int = activePort, discoveredServiceName: String = mdnsServiceName): AdbWifiSnapshot {
+         val enabled = bridge.isAdbWifiEnabled()
+         if (!enabled) {
+-            if (state == AdbWifiProtocol.STATE_ENABLING && AdbWifiProtocol.isBssidTrustBounce(enablingStartedAtMs, clockMs())) {
++            val now = clockMs()
++            val withinBssidWait = (state == AdbWifiProtocol.STATE_AWAITING_BSSID_TRUST &&
++                bssidWaitStartedAtMs > 0L && (now - bssidWaitStartedAtMs) in 0L..BSSID_TRUST_WAIT_TIMEOUT_MS)
++            if (withinBssidWait) {
++                activePort = 0
++                mdnsServiceName = ""
++                lastErrorCode = ""
++            } else if (state == AdbWifiProtocol.STATE_ENABLING && AdbWifiProtocol.isBssidTrustBounce(enablingStartedAtMs, now)) {
+                 state = AdbWifiProtocol.STATE_AWAITING_BSSID_TRUST
++                bssidWaitStartedAtMs = now
+                 activePort = 0
+                 mdnsServiceName = ""
+                 lastErrorCode = ""
+@@ -151,16 +167,19 @@ class AdbWifiSessionCoordinator(
+                 mdnsServiceName = ""
+                 managedSessionActive = false
+                 enablingStartedAtMs = 0L
++                bssidWaitStartedAtMs = 0L
+                 lastErrorCode = ""
+             }
+         } else if (AdbWifiProtocol.isValidPort(discoveredPort)) {
+             state = AdbWifiProtocol.STATE_ACTIVE
+             activePort = discoveredPort
+             mdnsServiceName = if (AdbWifiProtocol.isValidMdnsServiceName(discoveredServiceName)) discoveredServiceName else ""
++            bssidWaitStartedAtMs = 0L
+             lastErrorCode = ""
+         } else {
+             state = AdbWifiProtocol.STATE_ENABLING
+             activePort = 0
++            bssidWaitStartedAtMs = 0L
+             lastErrorCode = ""
+         }
+         return snapshot()
+@@ -197,6 +216,7 @@ class AdbWifiSessionCoordinator(
+         }
+ 
+         enablingStartedAtMs = clockMs()
++        bssidWaitStartedAtMs = 0L
+         if (!bridge.setAdbWifiEnabled(true)) {
+             enablingStartedAtMs = 0L
+             state = AdbWifiProtocol.STATE_ERROR
+@@ -213,12 +233,12 @@ class AdbWifiSessionCoordinator(
+     }
+ 
+     fun requestDisable(openSettingsIfUnprivileged: Boolean): AdbWifiSnapshot {
+-        managedSessionActive = false
+-        enablingStartedAtMs = 0L
+-        activePort = 0
+-        mdnsServiceName = ""
+-
+         if (!bridge.isAdbWifiEnabled()) {
++            managedSessionActive = false
++            enablingStartedAtMs = 0L
++            bssidWaitStartedAtMs = 0L
++            activePort = 0
++            mdnsServiceName = ""
+             state = AdbWifiProtocol.STATE_INACTIVE
+             lastErrorCode = ""
+             return snapshot()
+@@ -228,17 +248,28 @@ class AdbWifiSessionCoordinator(
+             if (openSettingsIfUnprivileged) {
+                 bridge.openWirelessDebuggingSettings()
+             }
+-            state = AdbWifiProtocol.STATE_ERROR
+-            lastErrorCode = AdbWifiProtocol.ERROR_PERMISSION_REQUIRED
+-            return snapshot()
++            // Keep existing active port and discovery state intact because Wireless
++            // Debugging is still running on the phone in manual fallback mode.
++            return snapshot().copy(
++                state = AdbWifiProtocol.STATE_ERROR,
++                port = 0,
++                errorCode = AdbWifiProtocol.ERROR_PERMISSION_REQUIRED,
++            )
+         }
+ 
+         if (!bridge.setAdbWifiEnabled(false)) {
+-            state = AdbWifiProtocol.STATE_ERROR
+-            lastErrorCode = AdbWifiProtocol.ERROR_TOGGLE_FAILED
+-            return snapshot()
++            return snapshot().copy(
++                state = AdbWifiProtocol.STATE_ERROR,
++                port = 0,
++                errorCode = AdbWifiProtocol.ERROR_TOGGLE_FAILED,
++            )
+         }
+ 
++        managedSessionActive = false
++        enablingStartedAtMs = 0L
++        bssidWaitStartedAtMs = 0L
++        activePort = 0
++        mdnsServiceName = ""
+         state = AdbWifiProtocol.STATE_INACTIVE
+         lastErrorCode = ""
+         return snapshot()
+@@ -246,8 +277,10 @@ class AdbWifiSessionCoordinator(
+ 
+     fun onSystemSettingChanged(enabled: Boolean): AdbWifiSnapshot {
+         if (!enabled) {
+-            if (state == AdbWifiProtocol.STATE_ENABLING && AdbWifiProtocol.isBssidTrustBounce(enablingStartedAtMs, clockMs())) {
++            val now = clockMs()
++            if (state == AdbWifiProtocol.STATE_ENABLING && AdbWifiProtocol.isBssidTrustBounce(enablingStartedAtMs, now)) {
+                 state = AdbWifiProtocol.STATE_AWAITING_BSSID_TRUST
++                bssidWaitStartedAtMs = now
+                 activePort = 0
+                 mdnsServiceName = ""
+                 lastErrorCode = ""
+@@ -258,11 +291,13 @@ class AdbWifiSessionCoordinator(
+             mdnsServiceName = ""
+             managedSessionActive = false
+             enablingStartedAtMs = 0L
++            bssidWaitStartedAtMs = 0L
+             lastErrorCode = ""
+             return snapshot()
+         }
+ 
+-        // System enabled adb_wifi_enabled (either programmatically, after BSSID approval, or manually).
++        // System enabled adb_wifi_enabled (programmatically, after BSSID approval, or manually).
++        bssidWaitStartedAtMs = 0L
+         lastErrorCode = ""
+         if (state != AdbWifiProtocol.STATE_ACTIVE || !AdbWifiProtocol.isValidPort(activePort)) {
+             state = AdbWifiProtocol.STATE_ENABLING
+@@ -271,6 +306,31 @@ class AdbWifiSessionCoordinator(
+         return snapshot()
+     }
+ 
++    fun onBssidTrustWaitTimeout(): AdbWifiSnapshot? {
++        if (state != AdbWifiProtocol.STATE_AWAITING_BSSID_TRUST) {
++            return null
++        }
++        if (bridge.isAdbWifiEnabled()) {
++            return syncFromSystem()
++        }
++        state = AdbWifiProtocol.STATE_INACTIVE
++        activePort = 0
++        mdnsServiceName = ""
++        managedSessionActive = false
++        enablingStartedAtMs = 0L
++        bssidWaitStartedAtMs = 0L
++        lastErrorCode = ""
++        return snapshot()
++    }
++
++    fun onLocalNetworkPermissionMissing(): AdbWifiSnapshot {
++        state = AdbWifiProtocol.STATE_ERROR
++        activePort = 0
++        mdnsServiceName = ""
++        lastErrorCode = AdbWifiProtocol.ERROR_LOCAL_NETWORK_PERMISSION
++        return snapshot()
++    }
++
+     fun onPortDiscovered(port: Int, serviceName: String): AdbWifiSnapshot? {
+         if (!AdbWifiProtocol.isValidPort(port) || !bridge.isAdbWifiEnabled()) {
+             return null
+@@ -278,6 +338,7 @@ class AdbWifiSessionCoordinator(
+         activePort = port
+         mdnsServiceName = if (AdbWifiProtocol.isValidMdnsServiceName(serviceName)) serviceName else ""
+         state = AdbWifiProtocol.STATE_ACTIVE
++        bssidWaitStartedAtMs = 0L
+         lastErrorCode = ""
+         return snapshot()
+     }
+@@ -319,6 +380,7 @@ class AdbWifiSessionCoordinator(
+         }
+         managedSessionActive = false
+         enablingStartedAtMs = 0L
++        bssidWaitStartedAtMs = 0L
+         activePort = 0
+         mdnsServiceName = ""
+         if (!bridge.isAdbWifiEnabled()) {
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/adbwifi/AdbWifiPlugin.kt b/src/main/java/org/kde/kdeconnect/plugins/adbwifi/AdbWifiPlugin.kt
+index c320d3d0e849f8278def287d6b252d961bd78c77..53c3bdeb67614c1d3d60e9fd8a862a357d30ec10 100644
+--- a/src/main/java/org/kde/kdeconnect/plugins/adbwifi/AdbWifiPlugin.kt
++++ b/src/main/java/org/kde/kdeconnect/plugins/adbwifi/AdbWifiPlugin.kt
+@@ -49,6 +49,7 @@ class AdbWifiPlugin : Plugin() {
+         const val PREF_MAX_SESSION = "adb_wifi_max_session_minutes"
+ 
+         private val mainHandler = Handler(Looper.getMainLooper())
++        private val watchdogLock = Any()
+         private val activePlugins = CopyOnWriteArraySet<AdbWifiPlugin>()
+         private var pendingDisconnectWatchdog: Runnable? = null
+         private var pendingMaxSessionWatchdog: Runnable? = null
+@@ -56,13 +57,17 @@ class AdbWifiPlugin : Plugin() {
+         fun getActivePlugins(): List<AdbWifiPlugin> = activePlugins.toList()
+ 
+         fun cancelDisconnectWatchdog() {
+-            pendingDisconnectWatchdog?.let { mainHandler.removeCallbacks(it) }
+-            pendingDisconnectWatchdog = null
++            synchronized(watchdogLock) {
++                pendingDisconnectWatchdog?.let { mainHandler.removeCallbacks(it) }
++                pendingDisconnectWatchdog = null
++            }
+         }
+ 
+         fun cancelMaxSessionWatchdog() {
+-            pendingMaxSessionWatchdog?.let { mainHandler.removeCallbacks(it) }
+-            pendingMaxSessionWatchdog = null
++            synchronized(watchdogLock) {
++                pendingMaxSessionWatchdog?.let { mainHandler.removeCallbacks(it) }
++                pendingMaxSessionWatchdog = null
++            }
+         }
+ 
+         fun setPersistedManagedSession(context: Context, active: Boolean, deadlineMs: Long = 0L) {
+@@ -78,50 +83,67 @@ class AdbWifiPlugin : Plugin() {
+         }
+ 
+         fun scheduleDisconnectWatchdog(context: Context, delayMinutes: Int) {
+-            cancelDisconnectWatchdog()
+-            val clamped = AdbWifiProtocol.clampTimeoutMinutes(
+-                delayMinutes,
+-                AdbWifiProtocol.MAX_CONFIGURABLE_DISCONNECT_MINUTES,
+-            )
+-            if (clamped <= 0) {
+-                return
+-            }
+-            val appCtx = context.applicationContext
+-            val runnable = Runnable {
++            synchronized(watchdogLock) {
++                pendingDisconnectWatchdog?.let { mainHandler.removeCallbacks(it) }
+                 pendingDisconnectWatchdog = null
+-                if (activePlugins.isNotEmpty()) {
+-                    return@Runnable
++                val clamped = AdbWifiProtocol.clampTimeoutMinutes(
++                    delayMinutes,
++                    AdbWifiProtocol.MAX_CONFIGURABLE_DISCONNECT_MINUTES,
++                )
++                if (clamped <= 0) {
++                    return
+                 }
+-                if (!isPersistedManagedSession(appCtx)) {
+-                    return@Runnable
++                val appCtx = context.applicationContext
++                val runnable = Runnable {
++                    synchronized(watchdogLock) {
++                        pendingDisconnectWatchdog = null
++                    }
++                    if (activePlugins.isNotEmpty()) {
++                        return@Runnable
++                    }
++                    if (!isPersistedManagedSession(appCtx)) {
++                        return@Runnable
++                    }
++                    Log.i(TAG, "Disconnect grace watchdog expired; disabling Wireless Debugging")
++                    stopManagedSessionFromSystem(appCtx)
+                 }
+-                Log.i(TAG, "Disconnect grace watchdog expired; disabling Wireless Debugging")
+-                stopManagedSessionFromSystem(appCtx)
++                pendingDisconnectWatchdog = runnable
++                mainHandler.postDelayed(runnable, clamped * 60_000L)
+             }
+-            pendingDisconnectWatchdog = runnable
+-            mainHandler.postDelayed(runnable, clamped * 60_000L)
+         }
+ 
+         fun scheduleMaxSessionWatchdog(context: Context, maxMinutes: Int) {
+-            cancelMaxSessionWatchdog()
+             val clamped = AdbWifiProtocol.clampTimeoutMinutes(
+                 maxMinutes,
+                 AdbWifiProtocol.MAX_CONFIGURABLE_SESSION_MINUTES,
+             )
+             if (clamped <= 0) {
++                cancelMaxSessionWatchdog()
+                 setPersistedManagedSession(context, active = true, deadlineMs = 0L)
+                 return
+             }
+-            val appCtx = context.applicationContext
+-            val delayMs = clamped * 60_000L
+-            setPersistedManagedSession(appCtx, active = true, deadlineMs = System.currentTimeMillis() + delayMs)
+-            val runnable = Runnable {
++            scheduleMaxSessionWatchdogDelayMs(context, clamped * 60_000L)
++        }
++
++        fun scheduleMaxSessionWatchdogDelayMs(context: Context, delayMs: Long) {
++            synchronized(watchdogLock) {
++                pendingMaxSessionWatchdog?.let { mainHandler.removeCallbacks(it) }
+                 pendingMaxSessionWatchdog = null
+-                Log.i(TAG, "Max session duration reached; disabling Wireless Debugging")
+-                stopManagedSessionFromSystem(appCtx)
++                if (delayMs <= 0L) {
++                    return
++                }
++                val appCtx = context.applicationContext
++                setPersistedManagedSession(appCtx, active = true, deadlineMs = System.currentTimeMillis() + delayMs)
++                val runnable = Runnable {
++                    synchronized(watchdogLock) {
++                        pendingMaxSessionWatchdog = null
++                    }
++                    Log.i(TAG, "Max session duration reached; disabling Wireless Debugging")
++                    stopManagedSessionFromSystem(appCtx)
++                }
++                pendingMaxSessionWatchdog = runnable
++                mainHandler.postDelayed(runnable, delayMs)
+             }
+-            pendingMaxSessionWatchdog = runnable
+-            mainHandler.postDelayed(runnable, delayMs)
+         }
+ 
+         fun stopManagedSessionFromSystem(context: Context) {
+@@ -133,7 +155,7 @@ class AdbWifiPlugin : Plugin() {
+             val plugins = activePlugins.toList()
+             if (plugins.isNotEmpty()) {
+                 for (plugin in plugins) {
+-                    plugin.disableFromLocalTrigger(openSettingsIfUnprivileged = false)
++                    plugin.disableFromLocalTrigger(openSettingsIfUnprivileged = false, showFeedback = false)
+                 }
+                 return
+             }
+@@ -163,12 +185,22 @@ class AdbWifiPlugin : Plugin() {
+         }
+     }
+ 
++    // All mutable plugin/coordinator fields are accessed strictly on the main thread
++    // (or via @Volatile snapshots for cross-thread UI/Tile reads).
++    @Volatile
++    private var destroyed: Boolean = false
++    @Volatile
++    private var uiStateSnapshot: String = AdbWifiProtocol.STATE_INACTIVE
++    @Volatile
++    private var uiPortSnapshot: Int = 0
++
+     private var bridge: AndroidAdbWifiSystemBridge? = null
+     private var coordinator: AdbWifiSessionCoordinator? = null
+     private var connectDiscoverer: AdbWifiPortDiscoverer? = null
+     private var pairingDiscoverer: AdbWifiPortDiscoverer? = null
+     private var settingsObserver: ContentObserver? = null
+     private var portDiscoveryTimeoutRunnable: Runnable? = null
++    private var bssidTrustTimeoutRunnable: Runnable? = null
+ 
+     override val minSdk: Int = Build.VERSION_CODES.R
+ 
+@@ -195,75 +227,98 @@ class AdbWifiPlugin : Plugin() {
+     }
+ 
+     override fun onCreate() {
+-        val sysBridge = AndroidAdbWifiSystemBridge(context.applicationContext)
+-        val coord = AdbWifiSessionCoordinator(sysBridge)
+-        bridge = sysBridge
+-        coordinator = coord
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+-            connectDiscoverer = AdbWifiPortDiscoverer(context.applicationContext)
+-            pairingDiscoverer = AdbWifiPortDiscoverer(context.applicationContext)
+-        }
++        destroyed = false
++        runOnMainThread {
++            if (destroyed) {
++                return@runOnMainThread
++            }
++            val appCtx = context.applicationContext
++            val sysBridge = AndroidAdbWifiSystemBridge(appCtx)
++            val coord = AdbWifiSessionCoordinator(sysBridge)
++            bridge = sysBridge
++            coordinator = coord
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
++                connectDiscoverer = AdbWifiPortDiscoverer(appCtx)
++                pairingDiscoverer = AdbWifiPortDiscoverer(appCtx)
++            }
+ 
+-        activePlugins.add(this)
+-        cancelDisconnectWatchdog()
++            activePlugins.add(this)
++            cancelDisconnectWatchdog()
+ 
+-        val watchdogPrefs = context.applicationContext.getSharedPreferences(WATCHDOG_PREFS, Context.MODE_PRIVATE)
+-        val persistedManaged = watchdogPrefs.getBoolean(KEY_MANAGED_ACTIVE, false)
+-        val deadlineMs = watchdogPrefs.getLong(KEY_SESSION_DEADLINE_MS, 0L)
+-        if (persistedManaged && deadlineMs > 0L && System.currentTimeMillis() >= deadlineMs) {
+-            coord.restoreManagedSessionFlag(true)
+-            coord.disableIfManagedWatchdogExpired()
+-            setPersistedManagedSession(context, active = false)
+-        } else {
+-            coord.restoreManagedSessionFlag(persistedManaged)
+-        }
++            val watchdogPrefs = appCtx.getSharedPreferences(WATCHDOG_PREFS, Context.MODE_PRIVATE)
++            val persistedManaged = watchdogPrefs.getBoolean(KEY_MANAGED_ACTIVE, false)
++            val deadlineMs = watchdogPrefs.getLong(KEY_SESSION_DEADLINE_MS, 0L)
++            if (!sysBridge.isAdbWifiEnabled()) {
++                if (persistedManaged) {
++                    setPersistedManagedSession(appCtx, active = false)
++                }
++            } else if (persistedManaged) {
++                val now = System.currentTimeMillis()
++                if (deadlineMs > 0L && now >= deadlineMs) {
++                    coord.restoreManagedSessionFlag(true)
++                    coord.disableIfManagedWatchdogExpired()
++                    setPersistedManagedSession(appCtx, active = false)
++                } else {
++                    coord.restoreManagedSessionFlag(true)
++                    if (deadlineMs > now) {
++                        scheduleMaxSessionWatchdogDelayMs(appCtx, deadlineMs - now)
++                    }
++                }
++            }
+ 
+-        registerSettingsObserver()
++            registerSettingsObserver()
+ 
+-        val initialSnapshot = coord.syncFromSystem()
+-        if (sysBridge.isAdbWifiEnabled()) {
+-            startConnectPortDiscovery()
+-        } else {
+-            cancelActiveNotification(context)
++            val initialSnapshot = coord.syncFromSystem()
++            updateUiSnapshots(initialSnapshot)
++            if (sysBridge.isAdbWifiEnabled()) {
++                ensureConnectPortDiscoveryRunning()
++            } else {
++                cancelActiveNotification(appCtx)
++            }
++            sendSnapshot(initialSnapshot)
++            refreshUi()
+         }
+-        sendSnapshot(initialSnapshot)
+-        refreshUi()
+     }
+ 
+     override fun onDestroy() {
++        destroyed = true
+         activePlugins.remove(this)
+-        cancelPortDiscoveryTimeout()
++        runOnMainThread {
++            cancelPortDiscoveryTimeout()
++            cancelBssidTrustTimeout()
+ 
+-        settingsObserver?.let { observer ->
+-            try {
+-                context.contentResolver.unregisterContentObserver(observer)
+-            } catch (_: RuntimeException) {
++            settingsObserver?.let { observer ->
++                try {
++                    context.contentResolver.unregisterContentObserver(observer)
++                } catch (_: RuntimeException) {
++                }
+             }
+-        }
+-        settingsObserver = null
++            settingsObserver = null
+ 
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+-            connectDiscoverer?.stop()
+-            pairingDiscoverer?.stop()
+-        }
+-        connectDiscoverer = null
+-        pairingDiscoverer = null
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
++                connectDiscoverer?.stop()
++                pairingDiscoverer?.stop()
++            }
++            connectDiscoverer = null
++            pairingDiscoverer = null
+ 
+-        val coord = coordinator
+-        if (coord != null && coord.managedSessionActive && activePlugins.isEmpty()) {
+-            val timeoutMinutes = readTimeoutSetting(PREF_DISCONNECT_TIMEOUT, AdbWifiProtocol.DEFAULT_DISCONNECT_TIMEOUT_MINUTES)
+-            scheduleDisconnectWatchdog(context, timeoutMinutes)
+-        }
++            val coord = coordinator
++            if (coord != null && coord.managedSessionActive && activePlugins.isEmpty()) {
++                val timeoutMinutes = readTimeoutSetting(PREF_DISCONNECT_TIMEOUT, AdbWifiProtocol.DEFAULT_DISCONNECT_TIMEOUT_MINUTES)
++                scheduleDisconnectWatchdog(context, timeoutMinutes)
++            }
+ 
+-        coordinator = null
+-        bridge = null
+-        requestTileRefresh(context)
++            coordinator = null
++            bridge = null
++            uiStateSnapshot = AdbWifiProtocol.STATE_INACTIVE
++            uiPortSnapshot = 0
++            requestTileRefresh(context)
++        }
+     }
+ 
+     override fun getUiButtons(): List<PluginUiButton> {
+-        val coord = coordinator
+-        val currentState = coord?.state ?: AdbWifiProtocol.STATE_INACTIVE
+-        val activePort = coord?.activePort ?: 0
++        val currentState = uiStateSnapshot
++        val activePort = uiPortSnapshot
+         val isActiveOrBusy = currentState == AdbWifiProtocol.STATE_ACTIVE ||
+             currentState == AdbWifiProtocol.STATE_ENABLING ||
+             currentState == AdbWifiProtocol.STATE_AWAITING_BSSID_TRUST
+@@ -276,13 +331,13 @@ class AdbWifiPlugin : Plugin() {
+             }
+             listOf(
+                 PluginUiButton(label, R.drawable.ic_stop) {
+-                    disableFromLocalTrigger(openSettingsIfUnprivileged = true)
++                    disableFromLocalTrigger(openSettingsIfUnprivileged = true, showFeedback = true)
+                 },
+             )
+         } else {
+             listOf(
+                 PluginUiButton(context.getString(R.string.adbwifi_action_enable), R.drawable.ic_wifi) {
+-                    enableFromLocalTrigger(openSettingsIfUnprivileged = true)
++                    enableFromLocalTrigger(openSettingsIfUnprivileged = true, showFeedback = true)
+                 },
+             )
+         }
+@@ -290,10 +345,11 @@ class AdbWifiPlugin : Plugin() {
+ 
+     override fun onPacketReceived(np: NetworkPacket): Boolean {
+         val action = AdbWifiProtocol.parseRequestAction(np) ?: return false
+-        mainHandler.post {
++        runOnMainThread {
++            if (destroyed) return@runOnMainThread
+             when (action) {
+-                AdbWifiProtocol.ACTION_ENABLE -> handleEnableRequest(openSettingsIfUnprivileged = false)
+-                AdbWifiProtocol.ACTION_DISABLE -> handleDisableRequest(openSettingsIfUnprivileged = false)
++                AdbWifiProtocol.ACTION_ENABLE -> handleEnableRequest(openSettingsIfUnprivileged = false, showFeedback = false)
++                AdbWifiProtocol.ACTION_DISABLE -> handleDisableRequest(openSettingsIfUnprivileged = false, showFeedback = false)
+                 AdbWifiProtocol.ACTION_STATUS -> handleStatusRequest()
+                 AdbWifiProtocol.ACTION_PAIR_START -> startPairingDiscovery()
+                 AdbWifiProtocol.ACTION_PAIR_STOP -> stopPairingDiscovery(sendInactive = true)
+@@ -302,30 +358,46 @@ class AdbWifiPlugin : Plugin() {
+         return true
+     }
+ 
+-    fun getCurrentState(): String = coordinator?.state ?: AdbWifiProtocol.STATE_INACTIVE
++    fun getCurrentState(): String = uiStateSnapshot
++
++    fun getActivePort(): Int = uiPortSnapshot
+ 
+-    fun getActivePort(): Int = coordinator?.activePort ?: 0
++    fun enableFromLocalTrigger(openSettingsIfUnprivileged: Boolean, showFeedback: Boolean = openSettingsIfUnprivileged) {
++        runOnMainThread {
++            if (destroyed) return@runOnMainThread
++            handleEnableRequest(openSettingsIfUnprivileged = openSettingsIfUnprivileged, showFeedback = showFeedback)
++        }
++    }
+ 
+-    fun enableFromLocalTrigger(openSettingsIfUnprivileged: Boolean) {
+-        mainHandler.post {
+-            handleEnableRequest(openSettingsIfUnprivileged = openSettingsIfUnprivileged)
++    fun disableFromLocalTrigger(openSettingsIfUnprivileged: Boolean, showFeedback: Boolean = openSettingsIfUnprivileged) {
++        runOnMainThread {
++            if (destroyed) return@runOnMainThread
++            handleDisableRequest(openSettingsIfUnprivileged = openSettingsIfUnprivileged, showFeedback = showFeedback)
+         }
+     }
+ 
+-    fun disableFromLocalTrigger(openSettingsIfUnprivileged: Boolean) {
+-        mainHandler.post {
+-            handleDisableRequest(openSettingsIfUnprivileged = openSettingsIfUnprivileged)
++    private fun runOnMainThread(block: () -> Unit) {
++        if (Looper.myLooper() == Looper.getMainLooper()) {
++            block()
++        } else {
++            mainHandler.post(block)
+         }
+     }
+ 
+-    private fun handleEnableRequest(openSettingsIfUnprivileged: Boolean) {
++    private fun updateUiSnapshots(snapshot: AdbWifiSnapshot) {
++        uiStateSnapshot = snapshot.state
++        uiPortSnapshot = if (snapshot.state == AdbWifiProtocol.STATE_ACTIVE) snapshot.port else 0
++    }
++
++    private fun handleEnableRequest(openSettingsIfUnprivileged: Boolean, showFeedback: Boolean) {
+         val coord = coordinator ?: return
+         val sysBridge = bridge ?: return
+ 
+         val snapshot = coord.requestEnable(openSettingsIfUnprivileged)
++        updateUiSnapshots(snapshot)
+         if (snapshot.state == AdbWifiProtocol.STATE_ERROR) {
+             sendSnapshot(snapshot)
+-            if (openSettingsIfUnprivileged) {
++            if (showFeedback) {
+                 val toastRes = when (snapshot.errorCode) {
+                     AdbWifiProtocol.ERROR_PERMISSION_REQUIRED -> R.string.adbwifi_toast_permission_required
+                     AdbWifiProtocol.ERROR_DEV_OPTIONS_DISABLED -> R.string.adbwifi_toast_dev_options_required
+@@ -344,29 +416,34 @@ class AdbWifiPlugin : Plugin() {
+         }
+ 
+         sendSnapshot(snapshot)
+-        if (snapshot.state == AdbWifiProtocol.STATE_ENABLING || sysBridge.isAdbWifiEnabled()) {
+-            startConnectPortDiscovery()
++        if (snapshot.state != AdbWifiProtocol.STATE_ACTIVE && sysBridge.isAdbWifiEnabled()) {
++            ensureConnectPortDiscoveryRunning()
+         }
+         refreshUi()
+     }
+ 
+-    private fun handleDisableRequest(openSettingsIfUnprivileged: Boolean) {
++    private fun handleDisableRequest(openSettingsIfUnprivileged: Boolean, showFeedback: Boolean) {
+         val coord = coordinator ?: return
+-        cancelPortDiscoveryTimeout()
+-        cancelDisconnectWatchdog()
+-        cancelMaxSessionWatchdog()
+-        setPersistedManagedSession(context, active = false)
+-
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+-            connectDiscoverer?.stop()
+-        }
+-        stopPairingDiscovery(sendInactive = true)
+ 
+         val snapshot = coord.requestDisable(openSettingsIfUnprivileged)
+         if (snapshot.state == AdbWifiProtocol.STATE_INACTIVE) {
++            cancelPortDiscoveryTimeout()
++            cancelBssidTrustTimeout()
++            cancelDisconnectWatchdog()
++            cancelMaxSessionWatchdog()
++            setPersistedManagedSession(context, active = false)
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
++                connectDiscoverer?.stop()
++            }
++            stopPairingDiscovery(sendInactive = true)
+             cancelActiveNotification(context)
+-        } else if (openSettingsIfUnprivileged && snapshot.errorCode == AdbWifiProtocol.ERROR_PERMISSION_REQUIRED) {
+-            Toast.makeText(context, R.string.adbwifi_toast_disable_manual, Toast.LENGTH_LONG).show()
++            updateUiSnapshots(snapshot)
++        } else {
++            // Unprivileged manual fallback: keep coordinator's live state/port and notification intact.
++            updateUiSnapshots(coord.snapshot())
++            if (showFeedback && snapshot.errorCode == AdbWifiProtocol.ERROR_PERMISSION_REQUIRED) {
++                Toast.makeText(context, R.string.adbwifi_toast_disable_manual, Toast.LENGTH_LONG).show()
++            }
+         }
+         sendSnapshot(snapshot)
+         refreshUi()
+@@ -376,8 +453,9 @@ class AdbWifiPlugin : Plugin() {
+         val coord = coordinator ?: return
+         val sysBridge = bridge ?: return
+         val snapshot = coord.syncFromSystem()
++        updateUiSnapshots(snapshot)
+         if (sysBridge.isAdbWifiEnabled() && snapshot.state != AdbWifiProtocol.STATE_ACTIVE) {
+-            startConnectPortDiscovery()
++            ensureConnectPortDiscoveryRunning()
+         }
+         sendSnapshot(snapshot)
+         refreshUi()
+@@ -387,18 +465,26 @@ class AdbWifiPlugin : Plugin() {
+         val uri = Settings.Global.getUriFor(AndroidAdbWifiSystemBridge.SETTING_ADB_WIFI_ENABLED)
+         val observer = object : ContentObserver(mainHandler) {
+             override fun onChange(selfChange: Boolean) {
++                if (destroyed) return
+                 val coord = coordinator ?: return
+                 val sysBridge = bridge ?: return
+                 val enabled = sysBridge.isAdbWifiEnabled()
+                 val snapshot = coord.onSystemSettingChanged(enabled)
++                updateUiSnapshots(snapshot)
+                 if (enabled) {
+-                    startConnectPortDiscovery()
++                    cancelBssidTrustTimeout()
++                    if (snapshot.state != AdbWifiProtocol.STATE_ACTIVE) {
++                        ensureConnectPortDiscoveryRunning()
++                    }
+                 } else {
+                     cancelPortDiscoveryTimeout()
+                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                         connectDiscoverer?.stop()
+                     }
+-                    if (snapshot.state == AdbWifiProtocol.STATE_INACTIVE) {
++                    if (snapshot.state == AdbWifiProtocol.STATE_AWAITING_BSSID_TRUST) {
++                        scheduleBssidTrustTimeout()
++                    } else if (snapshot.state == AdbWifiProtocol.STATE_INACTIVE) {
++                        cancelBssidTrustTimeout()
+                         cancelMaxSessionWatchdog()
+                         setPersistedManagedSession(context, active = false)
+                         cancelActiveNotification(context)
+@@ -416,19 +502,20 @@ class AdbWifiPlugin : Plugin() {
+         }
+     }
+ 
+-    private fun startConnectPortDiscovery() {
+-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
++    private fun ensureConnectPortDiscoveryRunning() {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || destroyed) {
+             return
+         }
+         val discoverer = connectDiscoverer ?: return
++        if (discoverer.isRunningFor(AdbWifiProtocol.SERVICE_TYPE_CONNECT)) {
++            return
++        }
+         if (!discoverer.hasLocalNetworkPermission()) {
+             val coord = coordinator ?: return
+-            val errSnap = coord.snapshot().copy(
+-                state = AdbWifiProtocol.STATE_ERROR,
+-                port = 0,
+-                errorCode = AdbWifiProtocol.ERROR_LOCAL_NETWORK_PERMISSION,
+-            )
++            val errSnap = coord.onLocalNetworkPermissionMissing()
++            updateUiSnapshots(errSnap)
+             sendSnapshot(errSnap)
++            refreshUi()
+             return
+         }
+ 
+@@ -436,20 +523,26 @@ class AdbWifiPlugin : Plugin() {
+         discoverer.start(
+             serviceType = AdbWifiProtocol.SERVICE_TYPE_CONNECT,
+             onPortFound = { port, serviceName ->
+-                mainHandler.post {
+-                    val coord = coordinator ?: return@post
++                runOnMainThread {
++                    if (destroyed) return@runOnMainThread
++                    val coord = coordinator ?: return@runOnMainThread
+                     cancelPortDiscoveryTimeout()
+-                    val snapshot = coord.onPortDiscovered(port, serviceName) ?: return@post
+-                    postActiveNotification(port)
++                    cancelBssidTrustTimeout()
++                    val snapshot = coord.onPortDiscovered(port, serviceName) ?: return@runOnMainThread
++                    updateUiSnapshots(snapshot)
++                    postActiveNotification(port, snapshot.canToggle)
+                     sendSnapshot(snapshot)
+                     refreshUi()
+                 }
+             },
+             onPortLost = {
+-                mainHandler.post {
+-                    val coord = coordinator ?: return@post
+-                    val snapshot = coord.onPortLost() ?: return@post
++                runOnMainThread {
++                    if (destroyed) return@runOnMainThread
++                    val coord = coordinator ?: return@runOnMainThread
++                    val snapshot = coord.onPortLost() ?: return@runOnMainThread
++                    updateUiSnapshots(snapshot)
+                     if (snapshot.state == AdbWifiProtocol.STATE_INACTIVE) {
++                        cancelBssidTrustTimeout()
+                         cancelMaxSessionWatchdog()
+                         setPersistedManagedSession(context, active = false)
+                         cancelActiveNotification(context)
+@@ -462,19 +555,24 @@ class AdbWifiPlugin : Plugin() {
+     }
+ 
+     private fun startPairingDiscovery() {
+-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || destroyed) {
+             return
+         }
+         val discoverer = pairingDiscoverer ?: return
++        if (discoverer.isRunningFor(AdbWifiProtocol.SERVICE_TYPE_PAIRING)) {
++            return
++        }
+         discoverer.start(
+             serviceType = AdbWifiProtocol.SERVICE_TYPE_PAIRING,
+             onPortFound = { port, _ ->
+-                mainHandler.post {
++                runOnMainThread {
++                    if (destroyed || coordinator == null) return@runOnMainThread
+                     sendPairPacket(active = true, pairingPort = port)
+                 }
+             },
+             onPortLost = {
+-                mainHandler.post {
++                runOnMainThread {
++                    if (destroyed || coordinator == null) return@runOnMainThread
+                     sendPairPacket(active = false, pairingPort = 0)
+                 }
+             },
+@@ -485,7 +583,7 @@ class AdbWifiPlugin : Plugin() {
+         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+             pairingDiscoverer?.stop()
+         }
+-        if (sendInactive) {
++        if (sendInactive && !destroyed) {
+             sendPairPacket(active = false, pairingPort = 0)
+         }
+     }
+@@ -494,8 +592,10 @@ class AdbWifiPlugin : Plugin() {
+         cancelPortDiscoveryTimeout()
+         val runnable = Runnable {
+             portDiscoveryTimeoutRunnable = null
++            if (destroyed) return@Runnable
+             val coord = coordinator ?: return@Runnable
+             val snapshot = coord.onPortDiscoveryTimeout() ?: return@Runnable
++            updateUiSnapshots(snapshot)
+             sendSnapshot(snapshot)
+             refreshUi()
+         }
+@@ -508,8 +608,33 @@ class AdbWifiPlugin : Plugin() {
+         portDiscoveryTimeoutRunnable = null
+     }
+ 
++    private fun scheduleBssidTrustTimeout() {
++        cancelBssidTrustTimeout()
++        val runnable = Runnable {
++            bssidTrustTimeoutRunnable = null
++            if (destroyed) return@Runnable
++            val coord = coordinator ?: return@Runnable
++            val snapshot = coord.onBssidTrustWaitTimeout() ?: return@Runnable
++            updateUiSnapshots(snapshot)
++            if (snapshot.state == AdbWifiProtocol.STATE_INACTIVE) {
++                cancelMaxSessionWatchdog()
++                setPersistedManagedSession(context, active = false)
++                cancelActiveNotification(context)
++            }
++            sendSnapshot(snapshot)
++            refreshUi()
++        }
++        bssidTrustTimeoutRunnable = runnable
++        mainHandler.postDelayed(runnable, AdbWifiSessionCoordinator.BSSID_TRUST_WAIT_TIMEOUT_MS)
++    }
++
++    private fun cancelBssidTrustTimeout() {
++        bssidTrustTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
++        bssidTrustTimeoutRunnable = null
++    }
++
+     private fun sendSnapshot(snapshot: AdbWifiSnapshot) {
+-        if (!isDeviceInitialized) {
++        if (!isDeviceInitialized || destroyed) {
+             return
+         }
+         val np = AdbWifiProtocol.buildStatePacket(
+@@ -525,7 +650,7 @@ class AdbWifiPlugin : Plugin() {
+     }
+ 
+     private fun sendPairPacket(active: Boolean, pairingPort: Int) {
+-        if (!isDeviceInitialized) {
++        if (!isDeviceInitialized || destroyed) {
+             return
+         }
+         device.sendPacket(AdbWifiProtocol.buildPairPacket(active, pairingPort))
+@@ -538,39 +663,52 @@ class AdbWifiPlugin : Plugin() {
+     }
+ 
+     @SuppressLint("MissingPermission")
+-    private fun postActiveNotification(port: Int) {
++    private fun postActiveNotification(port: Int, canToggle: Boolean) {
+         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+             if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                 return
+             }
+         }
+-        val stopIntent = Intent(context, AdbWifiActionReceiver::class.java).apply {
+-            action = AdbWifiActionReceiver.ACTION_STOP_ADB_WIFI
+-            setPackage(context.packageName)
++        val actionPendingIntent: PendingIntent
++        val actionLabel: String
++        val actionIcon: Int
++        if (canToggle) {
++            val stopIntent = Intent(context, AdbWifiActionReceiver::class.java).apply {
++                action = AdbWifiActionReceiver.ACTION_STOP_ADB_WIFI
++                setPackage(context.packageName)
++            }
++            actionPendingIntent = PendingIntent.getBroadcast(
++                context,
++                0,
++                stopIntent,
++                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
++            )
++            actionLabel = context.getString(R.string.adbwifi_action_stop_short)
++            actionIcon = R.drawable.ic_stop
++        } else {
++            val sysBridge = bridge ?: AndroidAdbWifiSystemBridge(context.applicationContext)
++            actionPendingIntent = PendingIntent.getActivity(
++                context,
++                1,
++                sysBridge.createWirelessDebuggingSettingsIntent(),
++                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
++            )
++            actionLabel = context.getString(R.string.adbwifi_action_open_settings_short)
++            actionIcon = R.drawable.ic_settings_24dp
+         }
+-        val stopPendingIntent = PendingIntent.getBroadcast(
+-            context,
+-            0,
+-            stopIntent,
+-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+-        )
+         val notification = NotificationCompat.Builder(context, NotificationHelper.Channels.DEFAULT)
+             .setSmallIcon(R.drawable.ic_wifi)
+             .setContentTitle(context.getString(R.string.adbwifi_notification_title))
+             .setContentText(context.getString(R.string.adbwifi_notification_text, port))
+             .setOngoing(true)
+             .setSilent(true)
+-            .addAction(
+-                R.drawable.ic_stop,
+-                context.getString(R.string.adbwifi_action_stop_short),
+-                stopPendingIntent,
+-            )
++            .addAction(actionIcon, actionLabel, actionPendingIntent)
+             .build()
+         NotificationManagerCompat.from(context).notify(NOTIFICATION_ID, notification)
+     }
+ 
+     private fun refreshUi() {
+-        if (isDeviceInitialized) {
++        if (isDeviceInitialized && !destroyed) {
+             device.onPluginsChanged()
+         }
+         requestTileRefresh(context)
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/adbwifi/AdbWifiPortDiscoverer.kt b/src/main/java/org/kde/kdeconnect/plugins/adbwifi/AdbWifiPortDiscoverer.kt
+index d5bcfd9862655b1df594616b1e82f8f7f8f1d080..cc50a6ce1b7b146956462b617f2f3a930d98630d 100644
+--- a/src/main/java/org/kde/kdeconnect/plugins/adbwifi/AdbWifiPortDiscoverer.kt
++++ b/src/main/java/org/kde/kdeconnect/plugins/adbwifi/AdbWifiPortDiscoverer.kt
+@@ -13,6 +13,8 @@ import android.net.ConnectivityManager
+ import android.net.nsd.NsdManager
+ import android.net.nsd.NsdServiceInfo
+ import android.os.Build
++import android.system.ErrnoException
++import android.system.OsConstants
+ import android.util.Log
+ import androidx.annotation.RequiresApi
+ import androidx.core.content.ContextCompat
+@@ -23,7 +25,7 @@ import java.net.InetSocketAddress
+ import java.net.NetworkInterface
+ import java.net.ServerSocket
+ import java.util.concurrent.ConcurrentHashMap
+-import java.util.concurrent.ExecutorService
++import java.util.concurrent.Executor
+ import java.util.concurrent.Executors
+ 
+ @RequiresApi(Build.VERSION_CODES.R)
+@@ -31,14 +33,35 @@ class AdbWifiPortDiscoverer(private val context: Context) {
+ 
+     companion object {
+         private const val TAG = "AdbWifiPortDiscoverer"
++
++        // Long-lived daemon executor shared across NSD sessions so asynchronous
++        // NsdManager.unregisterServiceInfoCallback notifications never hit a
++        // shut-down ExecutorService with RejectedExecutionException on API 34+.
++        private val sharedExecutor: Executor = Executors.newSingleThreadExecutor { runnable ->
++            Thread(runnable, "AdbWifiNsd").apply { isDaemon = true }
++        }
++
++        internal fun isAddressInUseError(error: Throwable?): Boolean {
++            var current: Throwable? = error
++            var depth = 0
++            while (current != null && depth < 8) {
++                if (current is ErrnoException) {
++                    return current.errno == OsConstants.EADDRINUSE
++                }
++                current = current.cause
++                depth += 1
++            }
++            val msg = error?.message?.lowercase() ?: ""
++            return msg.contains("eaddrinuse") || msg.contains("address already in use")
++        }
+     }
+ 
+     private val lock = Any()
+     private val nsdManager: NsdManager? = context.getSystemService(NsdManager::class.java)
+     private var resolveQueue: NsdResolveQueue? = null
+-    private var executor: ExecutorService? = null
+     private var discoveryListener: NsdManager.DiscoveryListener? = null
+     private var activeServiceType: String? = null
++    private var activeSessionId: Long = 0L
+     private var currentMatchedServiceName: String? = null
+     private var currentMatchedPort: Int = 0
+     private val activeInfoCallbacks = ConcurrentHashMap<String, NsdManager.ServiceInfoCallback>()
+@@ -53,6 +76,12 @@ class AdbWifiPortDiscoverer(private val context: Context) {
+         return true
+     }
+ 
++    fun isRunningFor(serviceType: String): Boolean {
++        synchronized(lock) {
++            return discoveryListener != null && activeServiceType == serviceType
++        }
++    }
++
+     fun start(
+         serviceType: String,
+         onPortFound: (port: Int, serviceName: String) -> Unit,
+@@ -66,8 +95,8 @@ class AdbWifiPortDiscoverer(private val context: Context) {
+ 
+         synchronized(lock) {
+             stopLocked()
+-            val exec = Executors.newSingleThreadExecutor()
+-            executor = exec
++            val sessionId = activeSessionId + 1L
++            activeSessionId = sessionId
+             activeServiceType = serviceType
+             currentMatchedServiceName = null
+             currentMatchedPort = 0
+@@ -78,24 +107,28 @@ class AdbWifiPortDiscoverer(private val context: Context) {
+ 
+             val listener = object : NsdManager.DiscoveryListener {
+                 override fun onDiscoveryStarted(regType: String) {
+-                    Log.d(TAG, "NSD discovery started for $regType")
++                    Log.d(TAG, "NSD discovery started for $regType (session=$sessionId)")
+                 }
+ 
+                 override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+-                    handleServiceFound(mgr, exec, serviceInfo, onPortFound, onPortLost)
++                    handleServiceFound(mgr, sessionId, serviceInfo, onPortFound, onPortLost)
+                 }
+ 
+                 override fun onServiceLost(serviceInfo: NsdServiceInfo) {
+-                    handleServiceLost(mgr, serviceInfo, onPortLost)
++                    handleServiceLost(mgr, sessionId, serviceInfo, onPortLost)
+                 }
+ 
+                 override fun onDiscoveryStopped(serviceType: String) {
+-                    Log.d(TAG, "NSD discovery stopped for $serviceType")
++                    Log.d(TAG, "NSD discovery stopped for $serviceType (session=$sessionId)")
+                 }
+ 
+                 override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                     Log.w(TAG, "NSD start discovery failed ($serviceType): $errorCode")
+-                    stop()
++                    synchronized(lock) {
++                        if (activeSessionId == sessionId && discoveryListener === this) {
++                            stopLocked()
++                        }
++                    }
+                 }
+ 
+                 override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
+@@ -122,16 +155,20 @@ class AdbWifiPortDiscoverer(private val context: Context) {
+     }
+ 
+     private fun stopLocked() {
++        activeSessionId += 1L
+         val mgr = nsdManager
+         if (mgr != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+-            for ((_, cb) in activeInfoCallbacks) {
++            val snapshot = activeInfoCallbacks.values.toList()
++            activeInfoCallbacks.clear()
++            for (cb in snapshot) {
+                 try {
+                     mgr.unregisterServiceInfoCallback(cb)
+                 } catch (_: IllegalArgumentException) {
+                 }
+             }
++        } else {
++            activeInfoCallbacks.clear()
+         }
+-        activeInfoCallbacks.clear()
+ 
+         discoveryListener?.let { listener ->
+             try {
+@@ -144,61 +181,85 @@ class AdbWifiPortDiscoverer(private val context: Context) {
+         activeServiceType = null
+         currentMatchedServiceName = null
+         currentMatchedPort = 0
+-
+-        executor?.shutdownNow()
+-        executor = null
+     }
+ 
+     private fun handleServiceFound(
+         mgr: NsdManager,
+-        exec: ExecutorService,
++        sessionId: Long,
+         serviceInfo: NsdServiceInfo,
+         onPortFound: (Int, String) -> Unit,
+         onPortLost: () -> Unit,
+     ) {
+         val serviceName = serviceInfo.serviceName ?: return
+         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+-            val existing = activeInfoCallbacks.remove(serviceName)
+-            if (existing != null) {
+-                try {
+-                    mgr.unregisterServiceInfoCallback(existing)
+-                } catch (_: IllegalArgumentException) {
+-                }
+-            }
+             val cb = object : NsdManager.ServiceInfoCallback {
+                 override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
+-                    activeInfoCallbacks.remove(serviceName)
++                    activeInfoCallbacks.remove(serviceName, this)
+                 }
+ 
+                 override fun onServiceUpdated(updatedInfo: NsdServiceInfo) {
++                    synchronized(lock) {
++                        if (activeSessionId != sessionId) {
++                            return
++                        }
++                    }
+                     val addresses = updatedInfo.hostAddresses.mapNotNull { it?.address }
+                     evaluateResolvedService(
++                        sessionId = sessionId,
+                         serviceName = updatedInfo.serviceName ?: serviceName,
+                         port = updatedInfo.port,
+                         candidateAddresses = addresses,
+-                        candidateInetAddresses = updatedInfo.hostAddresses,
+                         onPortFound = onPortFound,
+                     )
+                 }
+ 
+                 override fun onServiceLost() {
+-                    activeInfoCallbacks.remove(serviceName)
+-                    notifyIfCurrentLost(serviceName, onPortLost)
++                    activeInfoCallbacks.remove(serviceName, this)
++                    notifyIfCurrentLost(sessionId, serviceName, onPortLost)
+                 }
+ 
+                 override fun onServiceInfoCallbackUnregistered() {
+-                    activeInfoCallbacks.remove(serviceName)
++                    activeInfoCallbacks.remove(serviceName, this)
+                 }
+             }
+-            activeInfoCallbacks[serviceName] = cb
+-            try {
+-                mgr.registerServiceInfoCallback(serviceInfo, exec, cb)
++
++            val previous: NsdManager.ServiceInfoCallback?
++            synchronized(lock) {
++                if (activeSessionId != sessionId || discoveryListener == null) {
++                    return
++                }
++                previous = activeInfoCallbacks.put(serviceName, cb)
++            }
++
++            if (previous != null) {
++                try {
++                    mgr.unregisterServiceInfoCallback(previous)
++                } catch (_: IllegalArgumentException) {
++                }
++            }
++
++            val registered = try {
++                mgr.registerServiceInfoCallback(serviceInfo, sharedExecutor, cb)
++                true
+             } catch (e: RuntimeException) {
+                 Log.w(TAG, "registerServiceInfoCallback failed for $serviceName", e)
+-                activeInfoCallbacks.remove(serviceName)
++                activeInfoCallbacks.remove(serviceName, cb)
++                false
++            }
++            if (registered) {
++                val stale = synchronized(lock) { activeSessionId != sessionId }
++                if (stale) {
++                    activeInfoCallbacks.remove(serviceName, cb)
++                    try {
++                        mgr.unregisterServiceInfoCallback(cb)
++                    } catch (_: IllegalArgumentException) {
++                    }
++                }
+             }
+         } else {
+-            val queue = synchronized(lock) { resolveQueue } ?: return
++            val queue = synchronized(lock) {
++                if (activeSessionId == sessionId) resolveQueue else null
++            } ?: return
+             @Suppress("DEPRECATION")
+             queue.resolveOrEnqueue(serviceInfo, object : NsdManager.ResolveListener {
+                 override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
+@@ -209,13 +270,12 @@ class AdbWifiPortDiscoverer(private val context: Context) {
+                     @Suppress("DEPRECATION")
+                     val host = resolved.host
+                     val bytesList = if (host != null) listOf(host.address) else emptyList()
+-                    val inetList = if (host != null) listOf(host) else emptyList()
+-                    exec.execute {
++                    sharedExecutor.execute {
+                         evaluateResolvedService(
++                            sessionId = sessionId,
+                             serviceName = resolved.serviceName ?: serviceName,
+                             port = resolved.port,
+                             candidateAddresses = bytesList,
+-                            candidateInetAddresses = inetList,
+                             onPortFound = onPortFound,
+                         )
+                     }
+@@ -226,24 +286,29 @@ class AdbWifiPortDiscoverer(private val context: Context) {
+ 
+     private fun handleServiceLost(
+         mgr: NsdManager,
++        sessionId: Long,
+         serviceInfo: NsdServiceInfo,
+         onPortLost: () -> Unit,
+     ) {
+         val serviceName = serviceInfo.serviceName ?: return
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+-            activeInfoCallbacks.remove(serviceName)?.let { cb ->
+-                try {
+-                    mgr.unregisterServiceInfoCallback(cb)
+-                } catch (_: IllegalArgumentException) {
+-                }
++        val removed = synchronized(lock) {
++            if (activeSessionId != sessionId) {
++                return
+             }
++            activeInfoCallbacks.remove(serviceName)
+         }
+-        notifyIfCurrentLost(serviceName, onPortLost)
++        if (removed != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
++            try {
++                mgr.unregisterServiceInfoCallback(removed)
++            } catch (_: IllegalArgumentException) {
++            }
++        }
++        notifyIfCurrentLost(sessionId, serviceName, onPortLost)
+     }
+ 
+-    private fun notifyIfCurrentLost(serviceName: String, onPortLost: () -> Unit) {
++    private fun notifyIfCurrentLost(sessionId: Long, serviceName: String, onPortLost: () -> Unit) {
+         val wasCurrent = synchronized(lock) {
+-            if (currentMatchedServiceName == serviceName) {
++            if (activeSessionId == sessionId && currentMatchedServiceName == serviceName) {
+                 currentMatchedServiceName = null
+                 currentMatchedPort = 0
+                 true
+@@ -257,27 +322,35 @@ class AdbWifiPortDiscoverer(private val context: Context) {
+     }
+ 
+     private fun evaluateResolvedService(
++        sessionId: Long,
+         serviceName: String,
+         port: Int,
+         candidateAddresses: List<ByteArray>,
+-        candidateInetAddresses: List<InetAddress>,
+         onPortFound: (Int, String) -> Unit,
+     ) {
+         if (!AdbWifiProtocol.isValidPort(port)) {
+             return
+         }
++        synchronized(lock) {
++            if (activeSessionId != sessionId) {
++                return
++            }
++        }
++
+         val localAddresses = collectLocalInterfaceAddresses()
+-        val localBytes = localAddresses.map { it.address }
+-        if (!AdbWifiProtocol.matchesAnyLocalAddress(candidateAddresses, localBytes)) {
++        val matchedLocal = localAddresses.filter { local ->
++            candidateAddresses.any { cand -> cand.isNotEmpty() && cand.contentEquals(local.address) }
++        }
++        if (matchedLocal.isEmpty()) {
+             return
+         }
+-        if (!isPortBoundLocally(port, candidateInetAddresses)) {
++        if (!isPortBoundLocally(port, matchedLocal)) {
+             Log.d(TAG, "Ignoring stale mDNS port $port for $serviceName (not bound locally)")
+             return
+         }
+ 
+         val shouldEmit = synchronized(lock) {
+-            if (discoveryListener == null) {
++            if (activeSessionId != sessionId || discoveryListener == null) {
+                 false
+             } else if (currentMatchedServiceName == serviceName && currentMatchedPort == port) {
+                 false
+@@ -329,11 +402,19 @@ class AdbWifiPortDiscoverer(private val context: Context) {
+         return result
+     }
+ 
+-    private fun isPortBoundLocally(port: Int, matchedCandidates: List<InetAddress>): Boolean {
++    private fun isPortBoundLocally(port: Int, matchedLocalAddresses: List<InetAddress>): Boolean {
+         if (probeBindOccupied(InetAddress.getLoopbackAddress(), port)) {
+             return true
+         }
+-        for (addr in matchedCandidates) {
++        val ipv6Loopback = try {
++            InetAddress.getByAddress(ByteArray(16) { idx -> if (idx == 15) 1 else 0 })
++        } catch (_: IOException) {
++            null
++        }
++        if (ipv6Loopback != null && probeBindOccupied(ipv6Loopback, port)) {
++            return true
++        }
++        for (addr in matchedLocalAddresses) {
+             if (probeBindOccupied(addr, port)) {
+                 return true
+             }
+@@ -348,8 +429,8 @@ class AdbWifiPortDiscoverer(private val context: Context) {
+                 socket.bind(InetSocketAddress(address, port), 1)
+             }
+             false
+-        } catch (_: IOException) {
+-            true
++        } catch (e: IOException) {
++            isAddressInUseError(e)
+         }
+     }
+ }
+diff --git a/src/main/java/org/kde/kdeconnect/plugins/adbwifi/AdbWifiTileService.kt b/src/main/java/org/kde/kdeconnect/plugins/adbwifi/AdbWifiTileService.kt
+index 67f3a050f0e2c9eb166b17b12c35895a8f0fc02b..b88ce46c8fc060e9ad38c4e71b8cc71f6259e702 100644
+--- a/src/main/java/org/kde/kdeconnect/plugins/adbwifi/AdbWifiTileService.kt
++++ b/src/main/java/org/kde/kdeconnect/plugins/adbwifi/AdbWifiTileService.kt
+@@ -6,10 +6,14 @@
+ 
+ package org.kde.kdeconnect.plugins.adbwifi
+ 
++import android.app.PendingIntent
+ import android.os.Build
+ import android.service.quicksettings.Tile
+ import android.service.quicksettings.TileService
++import android.widget.Toast
+ import androidx.annotation.RequiresApi
++import androidx.core.service.quicksettings.PendingIntentActivityWrapper
++import androidx.core.service.quicksettings.TileServiceCompat
+ import org.kde.kdeconnect_tp.R
+ 
+ @RequiresApi(Build.VERSION_CODES.R)
+@@ -17,40 +21,79 @@ class AdbWifiTileService : TileService() {
+ 
+     override fun onStartListening() {
+         super.onStartListening()
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
++            return
++        }
+         updateTileState()
+     }
+ 
+     override fun onClick() {
+         super.onClick()
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
++            return
++        }
++        if (isLocked) {
++            unlockAndRun { handleTileClick() }
++        } else {
++            handleTileClick()
++        }
++    }
++
++    private fun handleTileClick() {
+         val bridge = AndroidAdbWifiSystemBridge(applicationContext)
+-        val activePlugins = AdbWifiPlugin.getActivePlugins()
++        if (!bridge.hasWriteSecureSettings()) {
++            launchWirelessDebuggingSettings(bridge)
++            return
++        }
+ 
++        val activePlugins = AdbWifiPlugin.getActivePlugins()
+         if (activePlugins.isNotEmpty()) {
+             val anyActive = activePlugins.any {
+                 val st = it.getCurrentState()
+                 st == AdbWifiProtocol.STATE_ACTIVE || st == AdbWifiProtocol.STATE_ENABLING || st == AdbWifiProtocol.STATE_AWAITING_BSSID_TRUST
+-            }
+-            for (plugin in activePlugins) {
+-                if (anyActive) {
+-                    plugin.disableFromLocalTrigger(openSettingsIfUnprivileged = true)
+-                } else {
+-                    plugin.enableFromLocalTrigger(openSettingsIfUnprivileged = true)
+-                }
++            } || bridge.isAdbWifiEnabled()
++            // Trigger toggle on the first active plugin only; ContentObserver syncs any additional paired devices.
++            val primary = activePlugins.first()
++            if (anyActive) {
++                primary.disableFromLocalTrigger(openSettingsIfUnprivileged = false, showFeedback = true)
++            } else {
++                primary.enableFromLocalTrigger(openSettingsIfUnprivileged = false, showFeedback = true)
+             }
+         } else {
+-            val enabled = bridge.isAdbWifiEnabled()
+-            if (bridge.hasWriteSecureSettings()) {
+-                bridge.setAdbWifiEnabled(!enabled)
+-                if (enabled) {
+-                    AdbWifiPlugin.cancelActiveNotification(applicationContext)
+-                }
++            val currentlyEnabled = bridge.isAdbWifiEnabled()
++            if (currentlyEnabled) {
++                AdbWifiPlugin.cancelDisconnectWatchdog()
++                AdbWifiPlugin.cancelMaxSessionWatchdog()
++                AdbWifiPlugin.setPersistedManagedSession(applicationContext, active = false)
++                bridge.setAdbWifiEnabled(false)
++                AdbWifiPlugin.cancelActiveNotification(applicationContext)
+             } else {
+-                bridge.openWirelessDebuggingSettings()
++                if (!bridge.isDeveloperOptionsEnabled()) {
++                    Toast.makeText(this, R.string.adbwifi_toast_dev_options_required, Toast.LENGTH_LONG).show()
++                } else if (!bridge.isWifiConnected()) {
++                    Toast.makeText(this, R.string.adbwifi_toast_wifi_required, Toast.LENGTH_LONG).show()
++                } else if (bridge.setAdbWifiEnabled(true)) {
++                    AdbWifiPlugin.scheduleMaxSessionWatchdog(
++                        applicationContext,
++                        AdbWifiProtocol.DEFAULT_MAX_SESSION_MINUTES,
++                    )
++                }
+             }
+         }
+         updateTileState()
+     }
+ 
++    private fun launchWirelessDebuggingSettings(bridge: AndroidAdbWifiSystemBridge) {
++        val wrapper = PendingIntentActivityWrapper(
++            this,
++            0,
++            bridge.createWirelessDebuggingSettingsIntent(),
++            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
++            false,
++        )
++        TileServiceCompat.startActivityAndCollapse(this, wrapper)
++    }
++
+     private fun updateTileState() {
+         val tile = qsTile ?: return
+         val bridge = AndroidAdbWifiSystemBridge(applicationContext)
+@@ -62,12 +105,13 @@ class AdbWifiTileService : TileService() {
+         if (isEnabled) {
+             tile.state = Tile.STATE_ACTIVE
+             tile.subtitle = if (activePort > 0) ":$activePort" else getString(R.string.adbwifi_tile_active)
+-        } else if (activePlugins.isEmpty() && !bridge.hasWriteSecureSettings()) {
+-            tile.state = Tile.STATE_UNAVAILABLE
+-            tile.subtitle = getString(R.string.adbwifi_tile_unavailable)
+         } else {
+             tile.state = Tile.STATE_INACTIVE
+-            tile.subtitle = getString(R.string.adbwifi_tile_inactive)
++            tile.subtitle = if (bridge.hasWriteSecureSettings()) {
++                getString(R.string.adbwifi_tile_inactive)
++            } else {
++                getString(R.string.adbwifi_tile_unavailable)
++            }
+         }
+         tile.updateTile()
+     }
+diff --git a/src/main/res/values-v30/bools_adb_wifi.xml b/src/main/res/values-v30/bools_adb_wifi.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..da996535f376027ca129cba44bdc1dfe8c71d209
+--- /dev/null
++++ b/src/main/res/values-v30/bools_adb_wifi.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- SPDX-FileCopyrightText: 2026 Dmitriy Volkov <dennshield@duck.com> -->
++<!-- SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL -->
++<resources>
++    <bool name="adbwifi_tile_enabled">true</bool>
++</resources>
+diff --git a/src/main/res/values/bools_adb_wifi.xml b/src/main/res/values/bools_adb_wifi.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..8bef82f4cac91fe0eb235be85faf543822cddb78
+--- /dev/null
++++ b/src/main/res/values/bools_adb_wifi.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- SPDX-FileCopyrightText: 2026 Dmitriy Volkov <dennshield@duck.com> -->
++<!-- SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL -->
++<resources>
++    <bool name="adbwifi_tile_enabled">false</bool>
++</resources>
+diff --git a/src/main/res/values/strings_adb_wifi.xml b/src/main/res/values/strings_adb_wifi.xml
+index b1733c2d15e42824e8f7b030529cac14c554ec48..a122777c6aa72f7b21ed8c028863b14568439712 100644
+--- a/src/main/res/values/strings_adb_wifi.xml
++++ b/src/main/res/values/strings_adb_wifi.xml
+@@ -9,6 +9,7 @@
+     <string name="adbwifi_action_disable">Disable ADB over Wi-Fi</string>
+     <string name="adbwifi_action_disable_port">Disable ADB over Wi-Fi (:%1$d)</string>
+     <string name="adbwifi_action_stop_short">Stop</string>
++    <string name="adbwifi_action_open_settings_short">Open Settings</string>
+ 
+     <string name="adbwifi_notification_title">ADB over Wi-Fi active</string>
+     <string name="adbwifi_notification_text">Wireless Debugging listening on port %1$d</string>
+diff --git a/src/test/java/org/kde/kdeconnect/plugins/adbwifi/AdbWifiControllerTest.kt b/src/test/java/org/kde/kdeconnect/plugins/adbwifi/AdbWifiControllerTest.kt
+index 88665d8786242124a8f093d8e19eb07450860c2d..b36e42416442407b321ecfb5c04bedefa5523507 100644
+--- a/src/test/java/org/kde/kdeconnect/plugins/adbwifi/AdbWifiControllerTest.kt
++++ b/src/test/java/org/kde/kdeconnect/plugins/adbwifi/AdbWifiControllerTest.kt
+@@ -149,4 +149,68 @@ class AdbWifiControllerTest {
+         assertEquals(AdbWifiProtocol.STATE_ERROR, errWifi.state)
+         assertEquals(AdbWifiProtocol.ERROR_WIFI_DISCONNECTED, errWifi.errorCode)
+     }
++
++    @Test
++    fun unprivilegedDisablePreservesActivePortAndState() {
++        val bridge = FakeSystemBridge(writeSecureSettings = false, adbWifiEnabled = true)
++        val coordinator = AdbWifiSessionCoordinator(bridge)
++
++        val active = coordinator.onPortDiscovered(39111, "adb-MANUAL-998877")
++        assertNotNull(active)
++        assertEquals(AdbWifiProtocol.STATE_ACTIVE, coordinator.state)
++        assertEquals(39111, coordinator.activePort)
++
++        val err = coordinator.requestDisable(openSettingsIfUnprivileged = false)
++        assertEquals(AdbWifiProtocol.STATE_ERROR, err.state)
++        assertEquals(AdbWifiProtocol.ERROR_PERMISSION_REQUIRED, err.errorCode)
++        // Live coordinator state and discovered port remain intact because adbd is still running.
++        assertEquals(AdbWifiProtocol.STATE_ACTIVE, coordinator.state)
++        assertEquals(39111, coordinator.activePort)
++    }
++
++    @Test
++    fun bssidWaitPreservedAcrossStatusSyncAndResetsOnTimeout() {
++        var now = 50_000L
++        val bridge = FakeSystemBridge()
++        val coordinator = AdbWifiSessionCoordinator(bridge) { now }
++
++        coordinator.requestEnable(openSettingsIfUnprivileged = false)
++        now += 500L
++        bridge.adbWifiEnabled = false
++        val waiting = coordinator.onSystemSettingChanged(enabled = false)
++        assertEquals(AdbWifiProtocol.STATE_AWAITING_BSSID_TRUST, waiting.state)
++
++        // Status poll during BSSID dialog must not abort the awaiting_bssid_trust state.
++        now += 5_000L
++        val synced = coordinator.syncFromSystem()
++        assertEquals(AdbWifiProtocol.STATE_AWAITING_BSSID_TRUST, synced.state)
++        assertTrue(coordinator.managedSessionActive)
++
++        // If user dismisses the dialog, timeout resets cleanly to inactive.
++        now += AdbWifiSessionCoordinator.BSSID_TRUST_WAIT_TIMEOUT_MS + 1000L
++        val timedOut = coordinator.onBssidTrustWaitTimeout()
++        assertNotNull(timedOut)
++        assertEquals(AdbWifiProtocol.STATE_INACTIVE, timedOut!!.state)
++        assertFalse(coordinator.managedSessionActive)
++    }
++
++    @Test
++    fun localNetworkPermissionMissingUpdatesState() {
++        val bridge = FakeSystemBridge()
++        val coordinator = AdbWifiSessionCoordinator(bridge)
++        val err = coordinator.onLocalNetworkPermissionMissing()
++        assertEquals(AdbWifiProtocol.STATE_ERROR, err.state)
++        assertEquals(AdbWifiProtocol.ERROR_LOCAL_NETWORK_PERMISSION, err.errorCode)
++        assertEquals(AdbWifiProtocol.STATE_ERROR, coordinator.state)
++    }
++
++    @Test
++    fun addressInUseErrorDetectionRejectsUnbindableErrors() {
++        val inUse = java.net.BindException("bind failed: EADDRINUSE (Address already in use)")
++        val notAvail = java.net.BindException("bind failed: EADDRNOTAVAIL (Cannot assign requested address)")
++        val invalidArg = java.net.SocketException("bind failed: EINVAL (Invalid argument)")
++        assertTrue(AdbWifiPortDiscoverer.isAddressInUseError(inUse))
++        assertFalse(AdbWifiPortDiscoverer.isAddressInUseError(notAvail))
++        assertFalse(AdbWifiPortDiscoverer.isAddressInUseError(invalidArg))
++    }
+ }

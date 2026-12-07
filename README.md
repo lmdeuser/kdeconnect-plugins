@@ -3,13 +3,13 @@
 
 # KDE Connect Continuity Plugins
 
-This project extends [KDE Connect](https://kdeconnect.kde.org/) into a six-plugin continuity stack between Android (11-15+) and Linux desktops (Ubuntu 26.04 LTS and Gentoo Linux Portage EAPI 8, [Wayland](https://wayland.freedesktop.org/)) over KDE Connect's paired LAN mutual-[TLS](https://datatracker.ietf.org/doc/html/rfc8446) connection. It requires no USB cable, no ADB in daily use, and no third-party screen or webcam server.
+This project extends [KDE Connect](https://kdeconnect.kde.org/) into a seven-plugin continuity stack between Android (11-16+) and Linux desktops (Ubuntu 26.04 LTS and Gentoo Linux Portage EAPI 8, [Wayland](https://wayland.freedesktop.org/)) over KDE Connect's paired LAN mutual-[TLS](https://datatracker.ietf.org/doc/html/rfc8446) connection. Daily screen/webcam/clipboard continuity requires no USB cable or third-party server, while the optional `adb_wifi` developer plugin adds one-click Android Wireless Debugging automation.
 
-This repository (`lmdeuser/kdeconnect-plugins`) does not fork the desktop or Android codebases. Instead, it ships the SHA-256-locked patch series under [patches/](patches/), pinned base and result hashes in [stack.lock.json](stack.lock.json), a hardened reproducer ([tools/reproduce_stack.py](tools/reproduce_stack.py)), the multi-plugin registry ([plugins.toml](plugins.toml)), protocol specifications under `docs/plugins/`, Ubuntu 26.04 packaging overlays under [obs/](obs/), Gentoo Portage EAPI 8 overlay tooling under [gentoo/](gentoo/), and verification tests under [tests/](tests/). Anyone cloning this repository can reconstruct the exact 6-plugin desktop and Android source trees from pinned commits on [kdeconnect-kde](https://invent.kde.org/network/kdeconnect-kde) and [kdeconnect-android](https://invent.kde.org/network/kdeconnect-android) without trusting third-party mirrors.
+This repository (`lmdeuser/kdeconnect-plugins`) does not fork the desktop or Android codebases. Instead, it ships the SHA-256-locked patch series under [patches/](patches/), pinned base and result hashes in [stack.lock.json](stack.lock.json), a hardened reproducer ([tools/reproduce_stack.py](tools/reproduce_stack.py)), the multi-plugin registry ([plugins.toml](plugins.toml)), protocol specifications under `docs/plugins/`, Ubuntu 26.04 packaging overlays under [obs/](obs/), Gentoo Portage EAPI 8 overlay tooling under [gentoo/](gentoo/), and verification tests under [tests/](tests/). Anyone cloning this repository can reconstruct the exact 7-plugin desktop and Android source trees from pinned commits on [kdeconnect-kde](https://invent.kde.org/network/kdeconnect-kde) and [kdeconnect-android](https://invent.kde.org/network/kdeconnect-android) without trusting third-party mirrors.
 
 ## Included plugins and enhancements
 
-Six active features defined in [plugins.toml](plugins.toml) make up the continuity stack:
+Seven active features defined in [plugins.toml](plugins.toml) make up the continuity stack:
 
 | Plugin | Type | Summary | Specification |
 | --- | --- | --- | --- |
@@ -19,6 +19,7 @@ Six active features defined in [plugins.toml](plugins.toml) make up the continui
 | [`clipboard_images`](#image-clipboard-clipboard_images) | Enhancement | Bidirectional PNG/JPEG clipboard sync over Wi-Fi | [clipboard_images](docs/plugins/clipboard_images/spec.md) |
 | [`otp_autofill`](#otp-auto-copy-otp_autofill) | Enhancement | Automatic 2FA/OTP copy with secret hint and Android 15 fallback | [otp_autofill](docs/plugins/otp_autofill/spec.md) |
 | [`remote_auth`](#remote-biometric-auth-remote_auth) | New plugin | Phone fingerprint/credential approval for desktop requests | [remote_auth](docs/plugins/remote_auth/spec.md) |
+| [`adb_wifi`](#adb-over-wi-fi-adb_wifi) | New plugin | One-click Android 11+ Wireless Debugging toggle and automatic `adb connect` / cleanup | [adb_wifi](docs/plugins/adb_wifi/spec.md) |
 
 ### Screen Stream (`screenstream`)
 
@@ -63,6 +64,13 @@ Displays an interactive Android [`BiometricPrompt`](https://developer.android.co
 
 - **Hardware-backed ECDSA P-256 & key pinning:** Android generates a per-device ECDSA P-256 keypair inside `AndroidKeyStore` bound to `BiometricPrompt.CryptoObject` (`AUTH_BIOMETRIC_STRONG | AUTH_DEVICE_CREDENTIAL`, invalidated on biometric enrollment change) and signs `kdeconnect.remoteauth.v2|<challengeId>|<nonce>|<purpose>` using `SHA256withECDSA`. Desktop verifies the DER signature with OpenSSL 3.x (`EVP_DigestVerify*`), pins the device's X.509 SPKI public key on first valid approval (rejecting mismatches with `key_mismatch` until explicitly reset in `kdeconnect_remoteauth_config.qml`), and enforces single-use 256-bit CSPRNG nonces, 30 s TTL, and a 5 failures/minute rate limit on `org.kde.kdeconnect.device.remoteauth`.
 - **Opt-in session unlock:** Optionally unlocks an idle desktop session over [`org.freedesktop.login1`](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.login1.html) when `unlockAllowed` is enabled (`false` by default), emitting `challengeResolved` only after the asynchronous `login1.Unlock()` reply completes. System-wide PAM or polkit replacement is out of scope.
+
+### ADB over Wi-Fi (`adb_wifi`)
+
+Automates Android 11-16+ Wireless Debugging with a synchronized one-click toggle from either Android or Linux desktop (disabled by default; opt-in developer plugin).
+
+- **Local port discovery & pinned peer IP:** Android toggles `Settings.Global` `adb_wifi_enabled` using a one-time `adb shell pm grant <pkg> android.permission.WRITE_SECURE_SETTINGS` (no root, no Shizuku; degrades cleanly to manual toggle + `ContentObserver` when ungranted), discovers its own ephemeral `_adb-tls-connect._tcp` port locally via `NsdManager` (matched by raw local interface IP bytes and loopback occupancy), and sends only the port over KDE Connect's mutual-TLS link. Desktop ignores any packet IP field, pins strictly to `Device::getLocalIpAddress()`, runs `adb connect <pinned_ip>:<port>`, verifies `adb -s <endpoint> get-state == device`, and supports assisted `adb pair` (6-digit PIN via `stdin` only) plus an explicit allowlisted `WRITE_SECURE_SETTINGS` grant button.
+- **Phone-first teardown & safety watchdogs:** Deactivation runs best-effort device-scoped `reverse --remove-all`, disables `adb_wifi_enabled = 0` on the phone first (destroying wireless `TlsServer`, resetting the random port, and leaving USB `adbd` untouched), then runs targeted `adb disconnect <pinned_ip>:<port>` (cleaning only that transport's local forwards without interrupting USB devices or AVDs). Optional `killServerWhenIdle` (`false` by default) stops `adb kill-server` only when zero other ADB devices remain, while desktop sleep/shutdown hooks and Android disconnect/session watchdogs (5 min disconnect grace / 60 min max session by default for managed sessions) prevent forgotten open wireless debugging sessions.
 
 ## Install on Ubuntu 26.04 (x86_64, Wayland)
 
@@ -119,7 +127,7 @@ From `../repro/build-libei` and then `../repro/build-kdeconnect`, install build 
 
 ### Desktop packages on Gentoo Linux (Portage EAPI 8, Wayland)
 
-Generate a verified `kdeconnect-continuity` Portage EAPI 8 overlay (with `metadata/layout.conf`, `profiles/repo_name`, `kde-misc/kdeconnect/kdeconnect-27.03.70_p1.ebuild`, and SHA-256-verified `files/patches/`) directly from [stack.lock.json](stack.lock.json):
+Generate a verified `kdeconnect-continuity` Portage EAPI 8 overlay (with `metadata/layout.conf`, `profiles/repo_name`, `kde-misc/kdeconnect/kdeconnect-27.03.70_p2-r1.ebuild`, and SHA-256-verified `files/patches/`) directly from [stack.lock.json](stack.lock.json):
 
 ```bash
 python3 tools/reproduce_stack.py checkout \
@@ -174,6 +182,7 @@ Because of the `.debug` suffix, `Debug KDE Connect` installs alongside the Googl
 - **Camera (`CAMERA`):** required for Continuity Camera streaming and photo/PDF capture.
 - **Bluetooth Connect (`BLUETOOTH_CONNECT`):** required on Android 12+ for Bluetooth headset handoff (`bt_audio_switch`).
 - **Notification Listener + SMS (`READ_SMS`, `SEND_SMS`, `RECEIVE_SMS`, `READ_PHONE_STATE`):** required only if using notifications sync or Android 15 SMS-delta OTP fallback when notifications redact 2FA codes.
+- **Wireless Debugging toggle (`WRITE_SECURE_SETTINGS`, optional one-time `adb shell pm grant`):** enables programmatic one-click activation/deactivation of Android Wireless Debugging in `adb_wifi`; without the grant, `adb_wifi` falls back to manual toggle detection and automatic port sharing.
 
 ### Reproducibility and security model
 
@@ -245,11 +254,12 @@ Canvas interactions inside `ScreenCanvasWidget` (active only while streaming and
   - **`Scan document with phone`**: Triggers multi-page Android document scanner (`MODE_SCAN`) returning a consolidated PDF via `SharePlugin`.
   - **`Claim headset audio` / `Release headset audio`** (`bt_audio_switch`, visible when `allowedHeadsetMacs` is non-empty): Claims or releases allowlisted Bluetooth headsets manually.
   - **`Request biometric confirmation`** (`remote_auth`): Sends a signed biometric confirmation challenge to the paired phone and reports the verified outcome.
+  - **`Enable ADB over Wi-Fi` / `Disable ADB over Wi-Fi (<ip>:<port>)`** (`adb_wifi`): Toggles Android Wireless Debugging and connects or cleanly disconnects `adb` automatically.
 - **Non-Plasma System Tray Indicator (`kdeconnect-indicator`, Tier 2 Ubuntu GNOME Wayland):**
-  - Exposes **`View device screen` / `Stop screen stream`**, **`Wake device screen`**, **`Use phone as webcam` / `Stop phone webcam`**, **`Switch webcam to front/rear camera`**, **`Take photo with phone`**, **`Scan document with phone`**, and **`Claim headset audio` / `Release headset audio`** (when allowlisted MACs exist).
+  - Exposes **`View device screen` / `Stop screen stream`**, **`Wake device screen`**, **`Use phone as webcam` / `Stop phone webcam`**, **`Switch webcam to front/rear camera`**, **`Take photo with phone`**, **`Scan document with phone`**, **`Claim headset audio` / `Release headset audio`** (when allowlisted MACs exist), and **`Enable ADB over Wi-Fi` / `Disable ADB over Wi-Fi`**.
 - **Plasma Tray Applet (Plasmoid, `org.kde.kdeconnect`, Tier 1 Plasma 6 Wayland):**
   - **Device header quick toggle (`ScreenStream.qml`):** Icon button alongside battery/signal indicators toggles **`View device screen`** / **`Stop screen stream`**.
-  - **Overflow menu (`DeviceDelegate.qml`):** Exposes **`View device screen` / `Stop screen stream`**, **`Wake device screen`** (`screenstream`), **`Use phone as webcam` / `Stop phone webcam`**, **`Switch webcam to front camera` / `Switch webcam to rear camera`** (when webcam active), **`Take photo with phone`**, **`Scan document with phone`** (`continuity_camera`), plus **`Claim headset audio`** and **`Release headset audio`** (`bt_audio_switch`, shown when `allowedHeadsetMacs` is non-empty).
+  - **Overflow menu (`DeviceDelegate.qml`):** Exposes **`View device screen` / `Stop screen stream`**, **`Wake device screen`** (`screenstream`), **`Use phone as webcam` / `Stop phone webcam`**, **`Switch webcam to front camera` / `Switch webcam to rear camera`** (when webcam active), **`Take photo with phone`**, **`Scan document with phone`** (`continuity_camera`), **`Claim headset audio`** and **`Release headset audio`** (`bt_audio_switch`, shown when `allowedHeadsetMacs` is non-empty), and **`Enable ADB over Wi-Fi` / `Disable ADB over Wi-Fi`** (`adb_wifi`).
 - **Plasma Notification Action:**
   - **`Open on Phone Screen`** (shown on synced Android notifications with `hasContentIntent == true`): Triggers the phone's `contentIntent` and either wakes an active `screenstream` session or launches the viewer.
 - **Desktop KCM Plugin Settings (`kdeconnect-settings` and `kdeconnect-app` -> Plugin Settings):**
@@ -257,9 +267,14 @@ Canvas interactions inside `ScreenCanvasWidget` (active only while streaming and
   - **Continuity Camera (`kdeconnect_continuitycamera_config.qml`):** `defaultWidth`/`defaultHeight`/`defaultFps`, `defaultIncludeMic` (`true`), `captureDownloadDir`, opt-in `enableV4l2Loopback` (`false`), and optional `v4l2DevicePath`.
   - **Bluetooth Audio Handoff (`kdeconnect_btaudioswitch_config.qml`):** `autoSwitch` (`true`), comma-separated `allowedHeadsetMacs`, and preferred BlueZ `adapterPath` (`/org/bluez/hci0`).
   - **Remote Biometric Auth (`kdeconnect_remoteauth_config.qml`):** `unlockAllowed` (`false`), pinned device ECDSA P-256 key fingerprint display, and **Reset pinned device key** button.
+  - **ADB over Wi-Fi (`kdeconnect_adbwifi_config.qml`):** live `adb`/connection/permission status, `killServerWhenIdle` (`false`), assisted `_adb-tls-pairing._tcp` 6-digit PIN pairing, explicit **Grant WRITE_SECURE_SETTINGS via active ADB** button, and copyable manual `pm grant` command.
   - **Notifications / OTP Auto-Copy (`kdeconnect_notifications_config.qml`):** `autoCopyAuthCode` (`true`).
 
 ### Android `Debug KDE Connect` Buttons, Activities, and Settings
+
+- **ADB over Wi-Fi (`AdbWifiPlugin`, `AdbWifiTileService`, `AdbWifiSettingsFragment`):**
+  - Device button & Quick Settings tile: **`Enable ADB over Wi-Fi`** / **`Disable ADB over Wi-Fi (:<port>)`** (`ADB Wi-Fi` Quick Settings tile), plus ongoing status notification with one-tap **`Stop`**.
+  - Settings (`adbwifiplugin_preferences.xml`): live `WRITE_SECURE_SETTINGS` grant status, click-to-copy `adb shell pm grant` command, Developer Options launcher, OEM setup hints, and automatic safety shutdown timers (**Disable after PC disconnect**, default `5 minutes`; **Maximum session duration**, default `60 minutes`).
 
 - **Screen Stream (`ScreenStreamPlugin`):**
   - Device buttons: **`Start screen stream`** (launches `ScreenStreamPermissionActivity` `MediaProjection` consent), **`Stop screen stream`** (stops capture, releases BlueZ/headset claim, persists `explicitStop = true`), and live toggle **`Route audio to Bluetooth`** / **`Route audio to PC screencast`**.

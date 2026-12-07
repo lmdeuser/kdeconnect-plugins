@@ -43,7 +43,7 @@ class GentooPackagingTests(unittest.TestCase):
             self.assertEqual(repo_name_lines, ["kdeconnect-continuity"])
             self.assertTrue((out / "profiles" / "package.mask" / "gentoo-kdeconnect").is_file())
 
-            ebuild_path = out / "kde-misc" / "kdeconnect" / "kdeconnect-27.03.70_p2.ebuild"
+            ebuild_path = out / "kde-misc" / "kdeconnect" / "kdeconnect-27.03.70_p2-r1.ebuild"
             self.assertTrue(ebuild_path.is_file())
             ebuild_text = ebuild_path.read_text(encoding="utf-8")
 
@@ -61,7 +61,8 @@ class GentooPackagingTests(unittest.TestCase):
                 'ECM_TEST="forceoptional"',
                 "KFMIN=6.3.0",
                 "QTMIN=6.9.0",
-                "inherit ecm flag-o-matic kde.org udev xdg",
+                "inherit ecm flag-o-matic kde.org optfeature udev xdg",
+                'DESCRIPTION="KDE Connect with 7-plugin Continuity Stack"',
                 'LICENSE="GPL-2+"',
                 'SLOT="6"',
                 'KEYWORDS="amd64 ~arm64"',
@@ -88,6 +89,7 @@ class GentooPackagingTests(unittest.TestCase):
                 "-DWITH_PULSEAUDIO=ON",
                 "$(cmake_use_find_package telephony KF6ModemManagerQt)",
                 "use digitizer && udev_reload",
+                'optfeature "ADB over Wi-Fi debugging integration" dev-util/android-tools',
             ):
                 self.assertIn(required, ebuild_text)
 
@@ -162,7 +164,7 @@ class GentooPackagingTests(unittest.TestCase):
             self.assertTrue(res2["manifest_preserved"])
             self.assertEqual((existing / "profiles" / "repo_name").read_text(encoding="utf-8"), "custom-local\n")
             self.assertFalse(old_ebuild.exists())
-            self.assertTrue((existing / "kde-misc" / "kdeconnect" / "kdeconnect-27.03.70_p2.ebuild").is_file())
+            self.assertTrue((existing / "kde-misc" / "kdeconnect" / "kdeconnect-27.03.70_p2-r1.ebuild").is_file())
             self.assertEqual(
                 (existing / "kde-misc" / "kdeconnect" / "Manifest").read_text(encoding="utf-8").strip(),
                 manifest_line,
@@ -244,7 +246,7 @@ class GentooPackagingTests(unittest.TestCase):
                 check_compliance=True,
             )
             self.assertEqual(res["gentoo_overlay"]["patch_count"], 2)
-            self.assertTrue((overlay_out / "kde-misc" / "kdeconnect" / "kdeconnect-27.03.70_p2.ebuild").is_file())
+            self.assertTrue((overlay_out / "kde-misc" / "kdeconnect" / "kdeconnect-27.03.70_p2-r1.ebuild").is_file())
             self.assertEqual((overlay_out / "profiles" / "repo_name").read_text(encoding="utf-8"), "kdeconnect-continuity\n")
 
             with self.assertRaises(ValueError):
@@ -280,7 +282,7 @@ class GentooPackagingTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(gp_proc.returncode, 0, gp_proc.stdout + gp_proc.stderr)
-            self.assertTrue((cli_overlay / "kde-misc" / "kdeconnect" / "kdeconnect-27.03.70_p2.ebuild").is_file())
+            self.assertTrue((cli_overlay / "kde-misc" / "kdeconnect" / "kdeconnect-27.03.70_p2-r1.ebuild").is_file())
 
 
 if __name__ == "__main__":

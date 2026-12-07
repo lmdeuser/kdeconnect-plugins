@@ -4,8 +4,8 @@
     "desktop": {
       "upstream_url": "https://invent.kde.org/network/kdeconnect-kde.git",
       "base_sha": "27568643beb5395d2fbb81416a32b18bb5a33c13",
-      "expected_tree_sha": "fa6c26d5dfef3ddc8caf644bfd9067b0fb8c0222",
-      "expected_head_sha": "2552dbe2a1b66f92e52cc75aa09d19f0bd206c65",
+      "expected_tree_sha": "3430c1f16a872b1dda7c09c6dc4825d9a42dd36b",
+      "expected_head_sha": "8a2c52640374aa13c0f0f8d17c986a4cfdbb61e8",
       "plugins": [
         {
           "id": "screenstream",
@@ -259,14 +259,37 @@
               "bytes": 20118
             }
           ]
+        },
+        {
+          "id": "adb_wifi",
+          "branch": "work/adb_wifi",
+          "expected_tree_sha": "62ab7a55744160a32adfd20367d6c0c5b3c39725",
+          "expected_head_sha": "c9df7ca6621f614b9aed4c75994be4de0804a03f",
+          "patches": [
+            {
+              "path": "patches/desktop/adb_wifi/0001-plugins-add-adb_wifi-one-click-Android-Wireless-Debu.patch",
+              "sha256": "14d07683f8ab2e669bc3006f743d8de884c8edb0c627708bbbc957b7933f9d6f",
+              "bytes": 88699
+            },
+            {
+              "path": "patches/desktop/adb_wifi/0002-adb_wifi-fix-teardown-on-remote-error-pairing-races-.patch",
+              "sha256": "5e53354579932114c3cf7ec322372496628f6879f8469fc55e47108c9e710f12",
+              "bytes": 29981
+            },
+            {
+              "path": "patches/desktop/adb_wifi/0003-adb_wifi-preserve-pending-teardown-on-late-phone-sta.patch",
+              "sha256": "b9fa0437d28f60cf553b3a0fcd5d895cef2890440f73a27a7c754816b0264cd9",
+              "bytes": 7072
+            }
+          ]
         }
       ]
     },
     "android": {
       "upstream_url": "https://invent.kde.org/network/kdeconnect-android.git",
       "base_sha": "6a6f7cd6cf7b3d576f653b3cfeba6eaad438faaa",
-      "expected_tree_sha": "ae5f747aa16341715803e72873717d310bf20bce",
-      "expected_head_sha": "47c6bf7b43d97f1defca59e7bb9561322d539cd5",
+      "expected_tree_sha": "484ed8c225412b79fbcd284a6810d12b06ea2533",
+      "expected_head_sha": "e531b10f875fd91eaeeeb2033bf69e756c88262e",
       "plugins": [
         {
           "id": "screenstream",
@@ -443,6 +466,24 @@
               "path": "patches/android/bt_audio_switch/0004-bt_audio_switch-honor-PID-scoped-arbiter-forceReleas.patch",
               "sha256": "b7563b4c8156862dade01b2b0fef264b9567cdd97a4f48d4c669ec3148aec2da",
               "bytes": 9897
+            }
+          ]
+        },
+        {
+          "id": "adb_wifi",
+          "branch": "work/adb_wifi",
+          "expected_tree_sha": "fb0fd0b803882f3cf8f0cc3c3b77482e7640a6c9",
+          "expected_head_sha": "6fdc26ba18ee9b8471941281db115f053540b909",
+          "patches": [
+            {
+              "path": "patches/android/adb_wifi/0001-plugins-add-AdbWifiPlugin-for-one-click-Android-Wire.patch",
+              "sha256": "ebfcd6ad43663bd8c0bc9dbe2b02ae547efa472be51747be7bea1b70b3886fb7",
+              "bytes": 85204
+            },
+            {
+              "path": "patches/android/adb_wifi/0002-adb_wifi-fix-NSD-executor-lifecycle-TileService-API-.patch",
+              "sha256": "914f196567b35c2cde846169923800cae7d321888554b16071235e6be7bc130f",
+              "bytes": 70460
             }
           ]
         }

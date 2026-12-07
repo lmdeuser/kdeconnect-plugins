@@ -1,0 +1,2263 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dmitriy Volkov <dennshield@duck.com>
+Date: Mon, 7 Dec 2026 15:57:03 +0500
+Subject: [PATCH 1/3] plugins: add adb_wifi one-click Android Wireless
+ Debugging plugin
+
+
+diff --git a/app/qml/DevicePage.qml b/app/qml/DevicePage.qml
+index b1e4cc3f6d1c0a8b4619fd73ae835c41df641b09..311fd7111e73e984a60e60c2364029f22ffa5383 100644
+--- a/app/qml/DevicePage.qml
++++ b/app/qml/DevicePage.qml
+@@ -277,6 +277,32 @@ Kirigami.ScrollablePage {
+                 section: "action"
+                 device: root.currentDevice
+             },
++            PluginItem {
++                id: adbWifiPluginItem
++                readonly property QtObject adbWifi: AdbWifiDbusInterfaceFactory.create(root.currentDevice.id())
++                readonly property Connections adbWifiConn: Connections {
++                    target: adbWifiPluginItem.adbWifi
++                    function onOperationFinishedProxy(success, message) {
++                        if (message && message.length > 0) {
++                            showPassiveNotification(message)
++                        }
++                    }
++                }
++                pluginName: "adbwifi"
++                iconNameOverride: "network-wireless"
++                name: {
++                    if (adbWifi.active && adbWifi.endpoint.length > 0) {
++                        return i18n("Disable ADB over Wi-Fi (%1)", adbWifi.endpoint)
++                    }
++                    if (adbWifi.busy) {
++                        return i18n("ADB over Wi-Fi (%1)...", adbWifi.state)
++                    }
++                    return i18n("Enable ADB over Wi-Fi")
++                }
++                onClick: () => adbWifi.toggleAdbWifi()
++                section: "action"
++                device: root.currentDevice
++            },
+             PluginItem {
+                 readonly property QtObject virtualMonitor: VirtualmonitorDbusInterfaceFactory.create(root.currentDevice.id())
+                 pluginName: "virtualmonitor"
+diff --git a/dbusinterfaces/CMakeLists.txt b/dbusinterfaces/CMakeLists.txt
+index 622c506c265c813f71890f88e23a0010b5e4ee9c..c0823dcd737f9cb878b94b858d9f71c7f5aeddf1 100644
+--- a/dbusinterfaces/CMakeLists.txt
++++ b/dbusinterfaces/CMakeLists.txt
+@@ -38,6 +38,7 @@ geninterface(${PROJECT_SOURCE_DIR}/plugins/connectivity-report/connectivity_repo
+ geninterface(${PROJECT_SOURCE_DIR}/plugins/sftp/sftpplugin.h generated/devicesftpinterface)
+ geninterface(${PROJECT_SOURCE_DIR}/plugins/notifications/notificationsplugin.h generated/devicenotificationsinterface)
+ geninterface(${PROJECT_SOURCE_DIR}/plugins/findmyphone/findmyphoneplugin.h generated/devicefindmyphoneinterface)
++geninterface(${PROJECT_SOURCE_DIR}/plugins/adb_wifi/adbwifiplugin.h generated/adbwifiinterface)
+ geninterface(${PROJECT_SOURCE_DIR}/plugins/notifications/notification.h generated/notificationinterface)
+ geninterface(${PROJECT_SOURCE_DIR}/plugins/mprisremote/mprisremoteplugin.h generated/mprisremoteinterface)
+ geninterface(${PROJECT_SOURCE_DIR}/plugins/remotecontrol/remotecontrolplugin.h generated/remotecontrolinterface)
+diff --git a/dbusinterfaces/dbusinterfaces.cpp b/dbusinterfaces/dbusinterfaces.cpp
+index 40374c314434af2c5ec49b1e2b6809294738b70a..e0449395e546407dbda50c5fa7035be991854af4 100644
+--- a/dbusinterfaces/dbusinterfaces.cpp
++++ b/dbusinterfaces/dbusinterfaces.cpp
+@@ -104,6 +104,17 @@ SftpDbusInterface::SftpDbusInterface(const QString &id, QObject *parent)
+ {
+ }
+ 
++AdbWifiDbusInterface::AdbWifiDbusInterface(const QString &id, QObject *parent)
++    : OrgKdeKdeconnectDeviceAdbwifiInterface(DaemonDbusInterface::activatedService(),
++                                             QLatin1String("/modules/kdeconnect/devices/%1/adbwifi").arg(id),
++                                             QDBusConnection::sessionBus(),
++                                             parent)
++{
++    connect(this, &OrgKdeKdeconnectDeviceAdbwifiInterface::stateChanged, this, &AdbWifiDbusInterface::stateChangedProxy);
++    connect(this, &OrgKdeKdeconnectDeviceAdbwifiInterface::pairingChanged, this, &AdbWifiDbusInterface::pairingChangedProxy);
++    connect(this, &OrgKdeKdeconnectDeviceAdbwifiInterface::operationFinished, this, &AdbWifiDbusInterface::operationFinishedProxy);
++}
++
+ MprisDbusInterface::MprisDbusInterface(const QString &id, QObject *parent)
+     : OrgKdeKdeconnectDeviceMprisremoteInterface(DaemonDbusInterface::activatedService(),
+                                                  QLatin1String("/modules/kdeconnect/devices/%1/mprisremote").arg(id),
+diff --git a/dbusinterfaces/dbusinterfaces.h b/dbusinterfaces/dbusinterfaces.h
+index 053e553fd1ba5ef9bd45f0ca95670a3b8520e429..1341611b28844535d2208293917fe60c85230ad3 100644
+--- a/dbusinterfaces/dbusinterfaces.h
++++ b/dbusinterfaces/dbusinterfaces.h
+@@ -15,6 +15,7 @@
+ #include "generated/daemoninterface.h"
+ #include "generated/deviceclipboardinterface.h"
+ #include "generated/devicefindmyphoneinterface.h"
++#include "generated/adbwifiinterface.h"
+ #include "generated/deviceinterface.h"
+ #include "generated/devicenotificationsinterface.h"
+ #include "generated/devicesftpinterface.h"
+@@ -148,6 +149,28 @@ public:
+     explicit SftpDbusInterface(const QString &deviceId, QObject *parent = nullptr);
+ };
+ 
++class KDECONNECTDBUSINTERFACES_EXPORT AdbWifiDbusInterface : public OrgKdeKdeconnectDeviceAdbwifiInterface
++{
++    Q_OBJECT
++    Q_PROPERTY(bool active READ active NOTIFY stateChangedProxy)
++    Q_PROPERTY(bool busy READ busy NOTIFY stateChangedProxy)
++    Q_PROPERTY(QString state READ state NOTIFY stateChangedProxy)
++    Q_PROPERTY(QString endpoint READ endpoint NOTIFY stateChangedProxy)
++    Q_PROPERTY(bool adbAvailable READ adbAvailable NOTIFY stateChangedProxy)
++    Q_PROPERTY(bool canToggleRemotely READ canToggleRemotely NOTIFY stateChangedProxy)
++    Q_PROPERTY(bool pairingAvailable READ pairingAvailable NOTIFY pairingChangedProxy)
++    Q_PROPERTY(int pairingPort READ pairingPort NOTIFY pairingChangedProxy)
++    Q_PROPERTY(QString remotePackageName READ remotePackageName NOTIFY stateChangedProxy)
++    Q_PROPERTY(QString lastError READ lastError NOTIFY stateChangedProxy)
++public:
++    explicit AdbWifiDbusInterface(const QString &deviceId, QObject *parent = nullptr);
++
++Q_SIGNALS:
++    void stateChangedProxy();
++    void pairingChangedProxy();
++    void operationFinishedProxy(bool success, const QString &message);
++};
++
+ class KDECONNECTDBUSINTERFACES_EXPORT MprisDbusInterface : public OrgKdeKdeconnectDeviceMprisremoteInterface
+ {
+     Q_OBJECT
+diff --git a/declarativeplugin/kdeconnectdeclarativeplugin.h b/declarativeplugin/kdeconnectdeclarativeplugin.h
+index c0ab263ec7b0956541fe0eb50de8102ed295a1f2..cf02c0f480a2abab4ac7f972164dc9fee53f7764 100644
+--- a/declarativeplugin/kdeconnectdeclarativeplugin.h
++++ b/declarativeplugin/kdeconnectdeclarativeplugin.h
+@@ -165,6 +165,14 @@ class RemoteKeyboardDbusInterfaceForeign
+     QML_FOREIGN(RemoteKeyboardDbusInterface)
+ };
+ 
++class AdbWifiDbusInterfaceForeign
++{
++    Q_GADGET
++    QML_NAMED_ELEMENT(AdbWifiDbusInterface)
++    QML_UNCREATABLE("")
++    QML_FOREIGN(AdbWifiDbusInterface)
++};
++
+ class MprisDbusInterfaceForeign
+ {
+     Q_GADGET
+@@ -361,6 +369,18 @@ public:
+     }
+ };
+ 
++class AdbWifiDbusInterfaceFactory : public QObject
++{
++    Q_OBJECT
++    QML_ELEMENT
++    QML_SINGLETON
++public:
++    Q_INVOKABLE AdbWifiDbusInterface *create(const QString &deviceId)
++    {
++        return new AdbWifiDbusInterface(deviceId);
++    }
++};
++
+ class RemoteControlDbusInterfaceFactory : public QObject
+ {
+     Q_OBJECT
+diff --git a/indicator/deviceindicator.cpp b/indicator/deviceindicator.cpp
+index 7f94783a67e8a375f09bca3428714eb631ae4ff4..a9d550c08c68b85d4fbe70ba1846b4f7454c66dc 100644
+--- a/indicator/deviceindicator.cpp
++++ b/indicator/deviceindicator.cpp
+@@ -94,6 +94,34 @@ DeviceIndicator::DeviceIndicator(DeviceDbusInterface *device)
+         },
+         this);
+ 
++    // ADB over Wi-Fi
++    auto *adbWifiIface = new AdbWifiDbusInterface(device->id(), this);
++    auto adbWifiAction = addAction(QIcon::fromTheme(QStringLiteral("network-wireless")), i18n("Enable ADB over Wi-Fi"));
++    adbWifiAction->setVisible(false);
++    auto updateAdbWifiAction = [adbWifiIface, adbWifiAction]() {
++        if (adbWifiIface->active()) {
++            const QString ep = adbWifiIface->endpoint();
++            adbWifiAction->setText(ep.isEmpty() ? i18n("Disable ADB over Wi-Fi") : i18n("Disable ADB over Wi-Fi (%1)", ep));
++        } else if (adbWifiIface->busy()) {
++            adbWifiAction->setText(i18n("ADB over Wi-Fi (%1)...", adbWifiIface->state()));
++        } else {
++            adbWifiAction->setText(i18n("Enable ADB over Wi-Fi"));
++        }
++    };
++    connect(adbWifiIface, &AdbWifiDbusInterface::stateChangedProxy, this, updateAdbWifiAction);
++    connect(adbWifiAction, &QAction::triggered, this, [adbWifiIface]() {
++        adbWifiIface->toggleAdbWifi();
++    });
++    setWhenAvailable(
++        device->hasPlugin(QStringLiteral("kdeconnect_adbwifi")),
++        [adbWifiAction, updateAdbWifiAction](bool error, bool available) {
++            adbWifiAction->setVisible(available && !error);
++            if (available && !error) {
++                updateAdbWifiAction();
++            }
++        },
++        this);
++
+     // Send file
+     auto sendFile = addAction(QIcon::fromTheme(QStringLiteral("document-share")), i18n("Send files"));
+     connect(sendFile, &QAction::triggered, device, [device]() {
+diff --git a/plasmoid/package/contents/ui/AdbWifi.qml b/plasmoid/package/contents/ui/AdbWifi.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..fdf4f8951545292ed8942b4bcaa774337274cd13
+--- /dev/null
++++ b/plasmoid/package/contents/ui/AdbWifi.qml
+@@ -0,0 +1,39 @@
++/**
++ * SPDX-FileCopyrightText: 2026 Dmitriy Volkov <dennshield@duck.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++pragma ComponentBehavior: Bound
++
++import QtQuick
++
++import org.kde.kdeconnect as KDEConnect
++
++QtObject {
++    id: root
++
++    required property KDEConnect.DeviceDbusInterface device
++
++    readonly property alias available: checker.available
++
++    readonly property KDEConnect.PluginChecker pluginChecker: KDEConnect.PluginChecker {
++        id: checker
++        pluginName: "adbwifi"
++        device: root.device
++    }
++
++    readonly property KDEConnect.AdbWifiDbusInterface plugin:
++        available ? KDEConnect.AdbWifiDbusInterfaceFactory.create(device.id()) : null
++
++    readonly property bool active: plugin?.active ?? false
++    readonly property bool busy: plugin?.busy ?? false
++    readonly property string endpoint: plugin?.endpoint ?? ""
++
++    function toggle(): void {
++        if (!plugin) {
++            return;
++        }
++        plugin.toggleAdbWifi();
++    }
++}
+diff --git a/plasmoid/package/contents/ui/DeviceDelegate.qml b/plasmoid/package/contents/ui/DeviceDelegate.qml
+index 2aff75be560ce421ce84feee1f58675c3e20f65d..cc37961e3ef049ca757ec0cb4d36b244af089c26 100644
+--- a/plasmoid/package/contents/ui/DeviceDelegate.qml
++++ b/plasmoid/package/contents/ui/DeviceDelegate.qml
+@@ -66,6 +66,11 @@ PlasmaComponents.ItemDelegate {
+         device: root.device
+     }
+ 
++    AdbWifi {
++        id: adbwifi
++        device: root.device
++    }
++
+     Share {
+         id: share
+         device: root.device
+@@ -145,6 +150,21 @@ PlasmaComponents.ItemDelegate {
+             }
+         }
+ 
++        // ADB over Wi-Fi
++        PlasmaExtras.MenuItem {
++            icon: "network-wireless"
++            visible: adbwifi.available
++            text: adbwifi.active
++                ? (adbwifi.endpoint.length > 0
++                    ? i18n("Disable ADB over Wi-Fi (%1)", adbwifi.endpoint)
++                    : i18n("Disable ADB over Wi-Fi"))
++                : (adbwifi.busy ? i18n("Stopping or starting ADB over Wi-Fi...") : i18n("Enable ADB over Wi-Fi"))
++
++            onClicked: {
++                adbwifi.toggle()
++            }
++        }
++
+         // SMS
+         PlasmaExtras.MenuItem {
+             icon: "message-new"
+diff --git a/plugins/CMakeLists.txt b/plugins/CMakeLists.txt
+index 0afd522eaf6dfa35ffceff69e9b34070a09218bc..5fe7a06fe3dcfb5c2fd4ab70f211227a8bead8cb 100644
+--- a/plugins/CMakeLists.txt
++++ b/plugins/CMakeLists.txt
+@@ -21,6 +21,7 @@ add_subdirectory(telephony)
+ add_subdirectory(mousepad)
+ add_subdirectory(sms)
+ add_subdirectory(screensaver-inhibit)
++add_subdirectory(adb_wifi)
+ add_subdirectory(virtualmonitor)
+ 
+ if(${CMAKE_SYSTEM_NAME} STREQUAL "Linux")
+diff --git a/plugins/adb_wifi/CMakeLists.txt b/plugins/adb_wifi/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..7ef0eaf4b071d9ff00b821dd055c8a4418556b67
+--- /dev/null
++++ b/plugins/adb_wifi/CMakeLists.txt
+@@ -0,0 +1,38 @@
++# SPDX-FileCopyrightText: 2026 Dmitriy Volkov <dennshield@duck.com>
++# SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++
++add_library(kdeconnectadbwificommon STATIC
++    adbwifilogic.cpp
++)
++set_property(TARGET kdeconnectadbwificommon PROPERTY POSITION_INDEPENDENT_CODE ON)
++target_include_directories(kdeconnectadbwificommon PUBLIC
++    ${PROJECT_SOURCE_DIR}
++    ${CMAKE_CURRENT_SOURCE_DIR}
++)
++target_link_libraries(kdeconnectadbwificommon PUBLIC
++    kdeconnectcore
++    Qt::Core
++    Qt::Network
++)
++
++kdeconnect_add_plugin(kdeconnect_adbwifi SOURCES
++    adbwifiplugin.cpp
++)
++target_link_libraries(kdeconnect_adbwifi
++    kdeconnectcore
++    kdeconnectadbwificommon
++    Qt::Core
++    Qt::DBus
++    Qt::Network
++    KF6::I18n
++    KF6::Notifications
++)
++
++install(FILES "kdeconnect_adbwifi_config.qml" DESTINATION ${KDE_INSTALL_DATADIR}/kdeconnect)
++
++if(BUILD_TESTING)
++    find_package(Qt6 ${QT_MIN_VERSION} REQUIRED COMPONENTS Test)
++    ecm_add_test(adbwifitest.cpp
++        LINK_LIBRARIES kdeconnectcore kdeconnectadbwificommon Qt::Core Qt::Network Qt::Test)
++    set_tests_properties(adbwifitest PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
++endif()
+diff --git a/plugins/adb_wifi/adbwifilogic.cpp b/plugins/adb_wifi/adbwifilogic.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..84fdc2ca3f4825ab67a8ab03e0c5cc40dfdf1833
+--- /dev/null
++++ b/plugins/adb_wifi/adbwifilogic.cpp
+@@ -0,0 +1,372 @@
++/**
++ * SPDX-FileCopyrightText: 2026 Dmitriy Volkov <dennshield@duck.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++#include "adbwifilogic.h"
++
++#include <QDir>
++#include <QMetaType>
++#include <QRegularExpression>
++#include <QSet>
++
++#include <cmath>
++
++namespace AdbWifi
++{
++
++namespace
++{
++
++bool extractExactInt(const NetworkPacket &np, const QString &key, int &out)
++{
++    if (!np.has(key)) {
++        return false;
++    }
++    const QVariant raw = np.get<QVariant>(key);
++    const int typeId = raw.typeId();
++    if (typeId == QMetaType::Bool || typeId == QMetaType::QString) {
++        return false;
++    }
++    if (typeId == QMetaType::Int || typeId == QMetaType::UInt || typeId == QMetaType::LongLong || typeId == QMetaType::ULongLong) {
++        bool ok = false;
++        const qlonglong val = raw.toLongLong(&ok);
++        if (!ok || val < 0 || val > kMaxValidPort) {
++            return false;
++        }
++        out = static_cast<int>(val);
++        return true;
++    }
++    if (typeId == QMetaType::Double || typeId == QMetaType::Float) {
++        bool ok = false;
++        const double val = raw.toDouble(&ok);
++        if (!ok || !std::isfinite(val) || std::floor(val) != val || val < 0.0 || val > static_cast<double>(kMaxValidPort)) {
++            return false;
++        }
++        out = static_cast<int>(val);
++        return true;
++    }
++    return false;
++}
++
++QHostAddress normalizeAddress(const QHostAddress &address)
++{
++    if (address.protocol() == QAbstractSocket::IPv6Protocol) {
++        bool ok = false;
++        const quint32 ipv4 = address.toIPv4Address(&ok);
++        if (ok) {
++            return QHostAddress(ipv4);
++        }
++    }
++    return address;
++}
++
++} // namespace
++
++bool isValidPort(int port)
++{
++    return port >= kMinValidPort && port <= kMaxValidPort;
++}
++
++bool isValidScopeId(const QString &scopeId)
++{
++    if (scopeId.isEmpty()) {
++        return true;
++    }
++    static const QRegularExpression kScopeRe(QStringLiteral("^[A-Za-z0-9_.:-]{1,15}$"));
++    return kScopeRe.match(scopeId).hasMatch();
++}
++
++bool isSafePeerAddress(const QHostAddress &address)
++{
++    const QHostAddress normalized = normalizeAddress(address);
++    if (normalized.isNull()) {
++        return false;
++    }
++    if (normalized.protocol() != QAbstractSocket::IPv4Protocol && normalized.protocol() != QAbstractSocket::IPv6Protocol) {
++        return false;
++    }
++    if (normalized.isLoopback() || normalized.isMulticast() || normalized.isBroadcast()) {
++        return false;
++    }
++    if (normalized == QHostAddress::Any || normalized == QHostAddress::AnyIPv4 || normalized == QHostAddress::AnyIPv6) {
++        return false;
++    }
++    if (normalized.protocol() == QAbstractSocket::IPv6Protocol && !isValidScopeId(normalized.scopeId())) {
++        return false;
++    }
++    return true;
++}
++
++QString formatEndpoint(const QHostAddress &address, int port)
++{
++    if (!isSafePeerAddress(address) || !isValidPort(port)) {
++        return {};
++    }
++    const QHostAddress normalized = normalizeAddress(address);
++    const QString hostStr = normalized.toString();
++    if (hostStr.isEmpty()) {
++        return {};
++    }
++    if (normalized.protocol() == QAbstractSocket::IPv6Protocol) {
++        return QStringLiteral("[%1]:%2").arg(hostStr, QString::number(port));
++    }
++    return QStringLiteral("%1:%2").arg(hostStr, QString::number(port));
++}
++
++bool isValidPairingCode(const QString &code)
++{
++    static const QRegularExpression kPinRe(QStringLiteral("^[0-9]{6}$"));
++    return kPinRe.match(code).hasMatch();
++}
++
++bool isAllowedAndroidPackage(const QString &packageName)
++{
++    return packageName == QLatin1String("org.kde.kdeconnect_tp") || packageName == QLatin1String("org.kde.kdeconnect_tp.debug");
++}
++
++bool isValidMdnsServiceName(const QString &serviceName)
++{
++    if (serviceName.isEmpty() || serviceName.size() > kMaxMdnsServiceNameLength) {
++        return false;
++    }
++    static const QRegularExpression kMdnsRe(QStringLiteral("^adb-[A-Za-z0-9._-]{1,88}$"));
++    return kMdnsRe.match(serviceName).hasMatch();
++}
++
++QString sanitizeErrorCode(const QString &raw)
++{
++    QString cleaned;
++    cleaned.reserve(qMin(raw.size(), kMaxErrorCodeLength));
++    for (const QChar ch : raw) {
++        if (cleaned.size() >= kMaxErrorCodeLength) {
++            break;
++        }
++        const ushort code = ch.unicode();
++        if ((code >= 'a' && code <= 'z') || (code >= 'A' && code <= 'Z') || (code >= '0' && code <= '9') || code == '_' || code == '-' || code == '.') {
++            cleaned.append(ch);
++        }
++    }
++    return cleaned;
++}
++
++StateMessage parseStatePacket(const NetworkPacket &np)
++{
++    StateMessage msg;
++    if (np.type() != PACKET_TYPE_ADBWIFI_STATE) {
++        return msg;
++    }
++
++    static const QSet<QString> kValidStates = {
++        QStringLiteral("inactive"),
++        QStringLiteral("enabling"),
++        QStringLiteral("awaiting_bssid_trust"),
++        QStringLiteral("active"),
++        QStringLiteral("disabling"),
++        QStringLiteral("error"),
++    };
++
++    const QString state = np.get<QString>(QStringLiteral("state")).trimmed();
++    if (!kValidStates.contains(state)) {
++        return msg;
++    }
++
++    int port = 0;
++    if (np.has(QStringLiteral("port"))) {
++        if (!extractExactInt(np, QStringLiteral("port"), port)) {
++            return msg;
++        }
++    }
++
++    if (state == QLatin1String("active")) {
++        if (!isValidPort(port)) {
++            return msg;
++        }
++    } else if (port != 0 && !isValidPort(port)) {
++        return msg;
++    } else {
++        port = 0;
++    }
++
++    msg.valid = true;
++    msg.state = state;
++    msg.port = port;
++    msg.canToggle = np.get<bool>(QStringLiteral("canToggle"), false);
++    msg.managed = np.get<bool>(QStringLiteral("managed"), false);
++
++    const QString pkg = np.get<QString>(QStringLiteral("packageName")).trimmed();
++    if (isAllowedAndroidPackage(pkg)) {
++        msg.packageName = pkg;
++    }
++
++    msg.errorCode = sanitizeErrorCode(np.get<QString>(QStringLiteral("errorCode")).trimmed());
++
++    const QString mdns = np.get<QString>(QStringLiteral("mdnsServiceName")).trimmed();
++    if (isValidMdnsServiceName(mdns)) {
++        msg.mdnsServiceName = mdns;
++    }
++    return msg;
++}
++
++PairMessage parsePairPacket(const NetworkPacket &np)
++{
++    PairMessage msg;
++    if (np.type() != PACKET_TYPE_ADBWIFI_PAIR) {
++        return msg;
++    }
++
++    const bool active = np.get<bool>(QStringLiteral("active"), false);
++    int port = 0;
++    if (np.has(QStringLiteral("pairingPort"))) {
++        if (!extractExactInt(np, QStringLiteral("pairingPort"), port)) {
++            return msg;
++        }
++    }
++
++    if (active) {
++        if (!isValidPort(port)) {
++            return msg;
++        }
++    } else {
++        port = 0;
++    }
++
++    msg.valid = true;
++    msg.active = active;
++    msg.pairingPort = port;
++    return msg;
++}
++
++ConnectOutcome parseAdbConnectOutput(int exitCode, const QString &stdoutText, const QString &stderrText)
++{
++    const QString combined = (stdoutText + QLatin1Char('\n') + stderrText).toLower();
++
++    if (combined.contains(QLatin1String("failed to authenticate")) || combined.contains(QLatin1String("device unauthorized"))) {
++        return ConnectOutcome::NeedsPairing;
++    }
++    if (combined.contains(QLatin1String("failed to connect")) || combined.contains(QLatin1String("cannot connect"))
++        || combined.contains(QLatin1String("unable to connect")) || combined.contains(QLatin1String("connection refused"))) {
++        return ConnectOutcome::ConnectionRefused;
++    }
++    if (combined.contains(QLatin1String("failed to resolve")) || combined.contains(QLatin1String("bad port"))
++        || combined.contains(QLatin1String("error:"))) {
++        return ConnectOutcome::Error;
++    }
++    if (exitCode != 0) {
++        return ConnectOutcome::Error;
++    }
++
++    const QStringList lines = stdoutText.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
++    for (const QString &rawLine : lines) {
++        const QString line = rawLine.trimmed().toLower();
++        if (line.startsWith(QLatin1String("already connected to "))) {
++            return ConnectOutcome::AlreadyConnected;
++        }
++        if (line.startsWith(QLatin1String("connected to "))) {
++            return ConnectOutcome::Connected;
++        }
++    }
++    return ConnectOutcome::Error;
++}
++
++DeviceState parseAdbGetStateOutput(int exitCode, const QString &stdoutText, const QString &stderrText)
++{
++    const QString combined = (stdoutText + QLatin1Char('\n') + stderrText).toLower();
++    if (combined.contains(QLatin1String("unauthorized"))) {
++        return DeviceState::Unauthorized;
++    }
++    if (combined.contains(QLatin1String("authorizing"))) {
++        return DeviceState::Authorizing;
++    }
++    if (combined.contains(QLatin1String("offline"))) {
++        return DeviceState::Offline;
++    }
++    if (exitCode != 0) {
++        return DeviceState::Unknown;
++    }
++
++    const QStringList lines = stdoutText.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
++    for (auto it = lines.crbegin(); it != lines.crend(); ++it) {
++        const QString line = it->trimmed().toLower();
++        if (line.startsWith(QLatin1Char('*'))) {
++            continue;
++        }
++        if (line == QLatin1String("device")) {
++            return DeviceState::Device;
++        }
++        if (line == QLatin1String("offline")) {
++            return DeviceState::Offline;
++        }
++        if (line == QLatin1String("unauthorized")) {
++            return DeviceState::Unauthorized;
++        }
++        if (line == QLatin1String("authorizing")) {
++            return DeviceState::Authorizing;
++        }
++    }
++    return DeviceState::Unknown;
++}
++
++QList<AdbDeviceEntry> parseAdbDevicesOutput(const QString &stdoutText)
++{
++    QList<AdbDeviceEntry> result;
++    static const QRegularExpression kWhitespace(QStringLiteral("\\s+"));
++    const QStringList lines = stdoutText.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
++    for (const QString &rawLine : lines) {
++        const QString line = rawLine.trimmed();
++        if (line.isEmpty() || line.startsWith(QLatin1Char('*')) || line.startsWith(QLatin1String("List of devices"))) {
++            continue;
++        }
++        const QStringList parts = line.split(kWhitespace, Qt::SkipEmptyParts);
++        if (parts.size() >= 2) {
++            result.append(AdbDeviceEntry{parts.at(0), parts.at(1)});
++        }
++    }
++    return result;
++}
++
++bool hasOtherConnectedDevices(const QList<AdbDeviceEntry> &devices, const QStringList &excludedSerials)
++{
++    const QSet<QString> excluded(excludedSerials.cbegin(), excludedSerials.cend());
++    for (const AdbDeviceEntry &entry : devices) {
++        if (!excluded.contains(entry.serial)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++QString findMatchingMdnsSerial(const QList<AdbDeviceEntry> &devices, const QString &mdnsServiceName)
++{
++    if (!isValidMdnsServiceName(mdnsServiceName)) {
++        return {};
++    }
++    const QString fullMdns = mdnsServiceName + QStringLiteral("._adb-tls-connect._tcp");
++    for (const AdbDeviceEntry &entry : devices) {
++        if (entry.serial == fullMdns || entry.serial == mdnsServiceName) {
++            return entry.serial;
++        }
++    }
++    return {};
++}
++
++QStringList candidateAdbPaths(const QString &pathLookupResult, const QString &androidSdkRoot, const QString &androidHome)
++{
++    QStringList candidates;
++    if (!pathLookupResult.trimmed().isEmpty()) {
++        candidates.append(pathLookupResult.trimmed());
++    }
++    if (!androidSdkRoot.trimmed().isEmpty()) {
++        candidates.append(QDir(androidSdkRoot.trimmed()).filePath(QStringLiteral("platform-tools/adb")));
++    }
++    if (!androidHome.trimmed().isEmpty()) {
++        const QString homeCandidate = QDir(androidHome.trimmed()).filePath(QStringLiteral("platform-tools/adb"));
++        if (!candidates.contains(homeCandidate)) {
++            candidates.append(homeCandidate);
++        }
++    }
++    return candidates;
++}
++
++} // namespace AdbWifi
+diff --git a/plugins/adb_wifi/adbwifilogic.h b/plugins/adb_wifi/adbwifilogic.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..57779f341c7449c26850e2610f045db6f381f647
+--- /dev/null
++++ b/plugins/adb_wifi/adbwifilogic.h
+@@ -0,0 +1,87 @@
++/**
++ * SPDX-FileCopyrightText: 2026 Dmitriy Volkov <dennshield@duck.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++#pragma once
++
++#include <QHostAddress>
++#include <QList>
++#include <QString>
++#include <QStringList>
++
++#include <core/networkpacket.h>
++
++#define PACKET_TYPE_ADBWIFI_REQUEST QStringLiteral("kdeconnect.adbwifi.request")
++#define PACKET_TYPE_ADBWIFI_STATE QStringLiteral("kdeconnect.adbwifi.state")
++#define PACKET_TYPE_ADBWIFI_PAIR QStringLiteral("kdeconnect.adbwifi.pair")
++
++namespace AdbWifi
++{
++
++inline constexpr int kMinValidPort = 1024;
++inline constexpr int kMaxValidPort = 65535;
++inline constexpr int kMaxErrorCodeLength = 64;
++inline constexpr int kMaxMdnsServiceNameLength = 96;
++
++enum class ConnectOutcome {
++    Connected,
++    AlreadyConnected,
++    NeedsPairing,
++    ConnectionRefused,
++    Error,
++};
++
++enum class DeviceState {
++    Device,
++    Unauthorized,
++    Authorizing,
++    Offline,
++    Unknown,
++};
++
++struct StateMessage {
++    bool valid = false;
++    QString state;
++    int port = 0;
++    bool canToggle = false;
++    bool managed = false;
++    QString packageName;
++    QString errorCode;
++    QString mdnsServiceName;
++};
++
++struct PairMessage {
++    bool valid = false;
++    bool active = false;
++    int pairingPort = 0;
++};
++
++struct AdbDeviceEntry {
++    QString serial;
++    QString state;
++};
++
++bool isValidPort(int port);
++bool isValidScopeId(const QString &scopeId);
++bool isSafePeerAddress(const QHostAddress &address);
++QString formatEndpoint(const QHostAddress &address, int port);
++
++bool isValidPairingCode(const QString &code);
++bool isAllowedAndroidPackage(const QString &packageName);
++bool isValidMdnsServiceName(const QString &serviceName);
++QString sanitizeErrorCode(const QString &raw);
++
++StateMessage parseStatePacket(const NetworkPacket &np);
++PairMessage parsePairPacket(const NetworkPacket &np);
++
++ConnectOutcome parseAdbConnectOutput(int exitCode, const QString &stdoutText, const QString &stderrText);
++DeviceState parseAdbGetStateOutput(int exitCode, const QString &stdoutText, const QString &stderrText);
++QList<AdbDeviceEntry> parseAdbDevicesOutput(const QString &stdoutText);
++bool hasOtherConnectedDevices(const QList<AdbDeviceEntry> &devices, const QStringList &excludedSerials);
++QString findMatchingMdnsSerial(const QList<AdbDeviceEntry> &devices, const QString &mdnsServiceName);
++
++QStringList candidateAdbPaths(const QString &pathLookupResult, const QString &androidSdkRoot, const QString &androidHome);
++
++} // namespace AdbWifi
+diff --git a/plugins/adb_wifi/adbwifiplugin.cpp b/plugins/adb_wifi/adbwifiplugin.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..110c0f5412b7d9ba8e93c4c3309d104057cbe821
+--- /dev/null
++++ b/plugins/adb_wifi/adbwifiplugin.cpp
+@@ -0,0 +1,925 @@
++/**
++ * SPDX-FileCopyrightText: 2026 Dmitriy Volkov <dennshield@duck.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++#include "adbwifiplugin.h"
++
++#include "plugin_adbwifi_debug.h"
++
++#include <KLocalizedString>
++#include <KNotification>
++#include <KPluginFactory>
++
++#include <QCoreApplication>
++#include <QDBusConnection>
++#include <QFileInfo>
++#include <QProcess>
++#include <QStandardPaths>
++#include <QTimer>
++
++#include <memory>
++
++K_PLUGIN_CLASS_WITH_JSON(AdbWifiPlugin, "kdeconnect_adbwifi.json")
++
++namespace
++{
++
++inline constexpr int kConnectTimeoutMs = 12000;
++inline constexpr int kQuickCommandTimeoutMs = 5000;
++inline constexpr int kReverseRemoveTimeoutMs = 2000;
++inline constexpr int kPairTimeoutMs = 30000;
++inline constexpr int kEnableWaitTimeoutMs = 18000;
++inline constexpr int kBssidTrustWaitTimeoutMs = 35000;
++inline constexpr int kDisableWaitTimeoutMs = 3000;
++inline constexpr int kSyncShutdownTimeoutMs = 1500;
++inline constexpr int kMaxConnectAttempts = 3;
++
++} // namespace
++
++AdbWifiPlugin::AdbWifiPlugin(QObject *parent, const QVariantList &args)
++    : KdeConnectPlugin(parent, args)
++    , m_processTimer(new QTimer(this))
++    , m_pendingActionTimer(new QTimer(this))
++    , m_retryTimer(new QTimer(this))
++{
++    m_processTimer->setSingleShot(true);
++    m_pendingActionTimer->setSingleShot(true);
++    m_retryTimer->setSingleShot(true);
++
++    connect(m_pendingActionTimer, &QTimer::timeout, this, &AdbWifiPlugin::onPendingActionTimeout);
++    connect(config(), &KdeConnectPluginConfig::configChanged, this, &AdbWifiPlugin::onConfigChanged);
++
++    if (QCoreApplication *app = QCoreApplication::instance()) {
++        connect(app, &QCoreApplication::aboutToQuit, this, &AdbWifiPlugin::onAboutToQuit);
++    }
++
++    QDBusConnection::systemBus().connect(QStringLiteral("org.freedesktop.login1"),
++                                         QStringLiteral("/org/freedesktop/login1"),
++                                         QStringLiteral("org.freedesktop.login1.Manager"),
++                                         QStringLiteral("PrepareForSleep"),
++                                         this,
++                                         SLOT(onSystemPrepareForSleepOrShutdown(bool)));
++    QDBusConnection::systemBus().connect(QStringLiteral("org.freedesktop.login1"),
++                                         QStringLiteral("/org/freedesktop/login1"),
++                                         QStringLiteral("org.freedesktop.login1.Manager"),
++                                         QStringLiteral("PrepareForShutdown"),
++                                         this,
++                                         SLOT(onSystemPrepareForSleepOrShutdown(bool)));
++
++    onConfigChanged();
++    refreshAdbExecutable();
++
++    if (device() && device()->isReachable()) {
++        requestStatus();
++    }
++}
++
++AdbWifiPlugin::~AdbWifiPlugin()
++{
++    performSyncShutdownCleanup();
++}
++
++QString AdbWifiPlugin::dbusPath() const
++{
++    return QStringLiteral("/modules/kdeconnect/devices/%1/adbwifi").arg(device()->id());
++}
++
++void AdbWifiPlugin::connected()
++{
++    refreshAdbExecutable();
++    requestStatus();
++}
++
++bool AdbWifiPlugin::active() const
++{
++    return m_state == QLatin1String("connected");
++}
++
++bool AdbWifiPlugin::busy() const
++{
++    return m_state == QLatin1String("enabling") || m_state == QLatin1String("connecting") || m_state == QLatin1String("disabling")
++        || m_state == QLatin1String("awaiting_bssid_trust");
++}
++
++QString AdbWifiPlugin::state() const
++{
++    return m_state;
++}
++
++QString AdbWifiPlugin::endpoint() const
++{
++    return m_activeEndpoint;
++}
++
++bool AdbWifiPlugin::adbAvailable() const
++{
++    return !m_adbPath.isEmpty();
++}
++
++bool AdbWifiPlugin::canToggleRemotely() const
++{
++    return m_canToggleRemotely;
++}
++
++bool AdbWifiPlugin::pairingAvailable() const
++{
++    return m_pairingAvailable;
++}
++
++int AdbWifiPlugin::pairingPort() const
++{
++    return m_pairingPort;
++}
++
++QString AdbWifiPlugin::remotePackageName() const
++{
++    return m_remotePackageName;
++}
++
++QString AdbWifiPlugin::lastError() const
++{
++    return m_lastError;
++}
++
++void AdbWifiPlugin::onConfigChanged()
++{
++    m_killServerWhenIdle = config()->getBool(QStringLiteral("killServerWhenIdle"), false);
++}
++
++void AdbWifiPlugin::refreshAdbExecutable()
++{
++    const QString pathLookup = QStandardPaths::findExecutable(QStringLiteral("adb"));
++    const QString sdkRoot = qEnvironmentVariable("ANDROID_SDK_ROOT");
++    const QString androidHome = qEnvironmentVariable("ANDROID_HOME");
++    const QStringList candidates = AdbWifi::candidateAdbPaths(pathLookup, sdkRoot, androidHome);
++
++    QString resolved;
++    for (const QString &candidate : candidates) {
++        const QFileInfo fi(candidate);
++        if (fi.exists() && fi.isFile() && fi.isExecutable()) {
++            resolved = fi.canonicalFilePath();
++            if (resolved.isEmpty()) {
++                resolved = candidate;
++            }
++            break;
++        }
++    }
++
++    if (m_adbPath != resolved) {
++        m_adbPath = resolved;
++        Q_EMIT stateChanged();
++    }
++}
++
++void AdbWifiPlugin::sendRequestAction(const QString &action)
++{
++    NetworkPacket np(PACKET_TYPE_ADBWIFI_REQUEST);
++    np.set(QStringLiteral("action"), action);
++    sendPacket(np);
++}
++
++void AdbWifiPlugin::setState(const QString &newState, const QString &errorMessage)
++{
++    const bool changed = (m_state != newState) || (m_lastError != errorMessage);
++    m_state = newState;
++    m_lastError = errorMessage;
++    if (changed) {
++        Q_EMIT stateChanged();
++    }
++}
++
++void AdbWifiPlugin::cancelActiveProcess()
++{
++    m_processTimer->stop();
++    m_retryTimer->stop();
++    if (!m_activeProcess) {
++        return;
++    }
++    QProcess *proc = m_activeProcess;
++    m_activeProcess = nullptr;
++    proc->disconnect(this);
++    if (proc->state() != QProcess::NotRunning) {
++        proc->kill();
++    }
++    proc->deleteLater();
++}
++
++void AdbWifiPlugin::runAdbCommand(const QStringList &args, int timeoutMs, const QByteArray &stdinData, AdbCommandCallback callback)
++{
++    refreshAdbExecutable();
++    if (m_adbPath.isEmpty()) {
++        if (callback) {
++            callback(-1, {}, {}, false, QStringLiteral("adb executable not found"));
++        }
++        return;
++    }
++
++    cancelActiveProcess();
++
++    const quint64 gen = m_generation;
++    auto *proc = new QProcess(this);
++    m_activeProcess = proc;
++
++#ifdef Q_OS_UNIX
++    proc->setUnixProcessParameters(QProcess::UnixProcessFlag::CloseFileDescriptors);
++#endif
++
++    auto finishedFlag = std::make_shared<bool>(false);
++    auto timedOutFlag = std::make_shared<bool>(false);
++
++    auto completeOnce = [this, proc, gen, finishedFlag, timedOutFlag, callback](int exitCode, const QString &startError) {
++        if (*finishedFlag) {
++            return;
++        }
++        *finishedFlag = true;
++        m_processTimer->stop();
++        if (m_activeProcess == proc) {
++            m_activeProcess = nullptr;
++        }
++        const QString stdoutText = QString::fromUtf8(proc->readAllStandardOutput());
++        const QString stderrText = QString::fromUtf8(proc->readAllStandardError());
++        proc->deleteLater();
++
++        if (m_generation != gen) {
++            return;
++        }
++        if (callback) {
++            callback(exitCode, stdoutText, stderrText, *timedOutFlag, startError);
++        }
++    };
++
++    if (!stdinData.isEmpty()) {
++        connect(proc, &QProcess::started, this, [proc, stdinData]() {
++            proc->write(stdinData);
++            proc->closeWriteChannel();
++        });
++    }
++
++    connect(proc, &QProcess::finished, this, [completeOnce](int exitCode, QProcess::ExitStatus exitStatus) {
++        const int normalizedCode = (exitStatus == QProcess::NormalExit) ? exitCode : -1;
++        completeOnce(normalizedCode, {});
++    });
++
++    connect(proc, &QProcess::errorOccurred, this, [proc, completeOnce](QProcess::ProcessError err) {
++        if (err == QProcess::FailedToStart) {
++            completeOnce(-1, proc->errorString());
++        }
++    });
++
++    m_processTimer->disconnect(this);
++    connect(m_processTimer, &QTimer::timeout, this, [proc, timedOutFlag, completeOnce]() {
++        *timedOutFlag = true;
++        if (proc->state() != QProcess::NotRunning) {
++            proc->kill();
++        }
++        completeOnce(-1, QStringLiteral("adb command timed out"));
++    });
++
++    m_processTimer->start(timeoutMs);
++    proc->start(m_adbPath, args);
++}
++
++void AdbWifiPlugin::enableAdbWifi()
++{
++    refreshAdbExecutable();
++    if (m_adbPath.isEmpty()) {
++        const QString msg = i18n("adb command not found. Install the adb package or Android Platform Tools.");
++        setState(QStringLiteral("error"), msg);
++        postNotification(i18n("ADB over Wi-Fi"), msg, true);
++        Q_EMIT operationFinished(false, msg);
++        return;
++    }
++
++    const QHostAddress peerAddr = device()->getLocalIpAddress();
++    if (!AdbWifi::isSafePeerAddress(peerAddr)) {
++        const QString msg = i18n("Device is not connected over a supported LAN link.");
++        setState(QStringLiteral("error"), msg);
++        postNotification(i18n("ADB over Wi-Fi"), msg, true);
++        Q_EMIT operationFinished(false, msg);
++        return;
++    }
++
++    ++m_generation;
++    m_waitingForPhoneDisable = false;
++    cancelActiveProcess();
++    setState(QStringLiteral("enabling"));
++    m_pendingActionTimer->start(kEnableWaitTimeoutMs);
++    sendRequestAction(QStringLiteral("enable"));
++}
++
++void AdbWifiPlugin::disableAdbWifi()
++{
++    ++m_generation;
++    const quint64 gen = m_generation;
++    m_pendingActionTimer->stop();
++    cancelActiveProcess();
++
++    if (m_activeEndpoint.isEmpty() && !m_phoneActiveOrManaged && m_state == QLatin1String("inactive")) {
++        return;
++    }
++
++    setState(QStringLiteral("disabling"));
++    beginPhoneFirstDisable(gen);
++}
++
++void AdbWifiPlugin::toggleAdbWifi()
++{
++    if (active() || m_state == QLatin1String("enabling") || m_state == QLatin1String("connecting")
++        || m_state == QLatin1String("awaiting_bssid_trust")) {
++        disableAdbWifi();
++    } else {
++        enableAdbWifi();
++    }
++}
++
++void AdbWifiPlugin::requestStatus()
++{
++    sendRequestAction(QStringLiteral("status"));
++}
++
++void AdbWifiPlugin::startPairing()
++{
++    sendRequestAction(QStringLiteral("pair_start"));
++}
++
++void AdbWifiPlugin::stopPairing()
++{
++    sendRequestAction(QStringLiteral("pair_stop"));
++    if (m_pairingAvailable || m_pairingPort != 0) {
++        m_pairingAvailable = false;
++        m_pairingPort = 0;
++        Q_EMIT pairingChanged();
++    }
++}
++
++void AdbWifiPlugin::pairWithCode(const QString &code)
++{
++    const QString trimmed = code.trimmed();
++    if (!AdbWifi::isValidPairingCode(trimmed)) {
++        const QString msg = i18n("Enter a valid 6-digit Wireless Debugging pairing code.");
++        Q_EMIT operationFinished(false, msg);
++        return;
++    }
++    if (!m_pairingAvailable || !AdbWifi::isValidPort(m_pairingPort)) {
++        const QString msg = i18n("No active Wireless Debugging pairing port reported by the phone.");
++        Q_EMIT operationFinished(false, msg);
++        return;
++    }
++
++    const QString pairEndpoint = AdbWifi::formatEndpoint(device()->getLocalIpAddress(), m_pairingPort);
++    if (pairEndpoint.isEmpty()) {
++        const QString msg = i18n("Device is not connected over a valid LAN address.");
++        Q_EMIT operationFinished(false, msg);
++        return;
++    }
++
++    ++m_generation;
++    const quint64 gen = m_generation;
++    const QByteArray stdinPayload = (trimmed + QLatin1Char('\n')).toUtf8();
++
++    runAdbCommand({QStringLiteral("pair"), pairEndpoint},
++                  kPairTimeoutMs,
++                  stdinPayload,
++                  [this, gen](int exitCode, const QString &stdoutText, const QString &stderrText, bool timedOut, const QString &startError) {
++                      if (m_generation != gen) {
++                          return;
++                      }
++                      if (timedOut || !startError.isEmpty() || exitCode != 0) {
++                          const QString detail = !startError.isEmpty() ? startError : (stderrText.trimmed().isEmpty() ? stdoutText.trimmed() : stderrText.trimmed());
++                          const QString msg = i18n("ADB wireless pairing failed: %1", detail);
++                          setState(QStringLiteral("needs_pairing"), msg);
++                          postNotification(i18n("ADB over Wi-Fi"), msg, true);
++                          Q_EMIT operationFinished(false, msg);
++                          return;
++                      }
++
++                      stopPairing();
++                      postNotification(i18n("ADB over Wi-Fi"), i18n("Wireless Debugging paired successfully."), false);
++                      Q_EMIT operationFinished(true, i18n("Wireless Debugging paired successfully."));
++
++                      if (AdbWifi::isValidPort(m_lastKnownRemotePort)) {
++                          const QString ep = AdbWifi::formatEndpoint(device()->getLocalIpAddress(), m_lastKnownRemotePort);
++                          if (!ep.isEmpty()) {
++                              setState(QStringLiteral("connecting"));
++                              connectToEndpoint(ep, 0, gen);
++                              return;
++                          }
++                      }
++                      requestStatus();
++                  });
++}
++
++void AdbWifiPlugin::grantWriteSecureSettings()
++{
++    if (m_state != QLatin1String("connected") || m_activeEndpoint.isEmpty()) {
++        const QString msg = i18n("Connect ADB over Wi-Fi before granting WRITE_SECURE_SETTINGS.");
++        Q_EMIT operationFinished(false, msg);
++        return;
++    }
++    if (!AdbWifi::isAllowedAndroidPackage(m_remotePackageName)) {
++        const QString msg = i18n("Phone did not report a recognized KDE Connect Android package.");
++        Q_EMIT operationFinished(false, msg);
++        return;
++    }
++
++    const quint64 gen = m_generation;
++    const QString targetPkg = m_remotePackageName;
++    runAdbCommand({QStringLiteral("-s"),
++                   m_activeEndpoint,
++                   QStringLiteral("shell"),
++                   QStringLiteral("pm"),
++                   QStringLiteral("grant"),
++                   targetPkg,
++                   QStringLiteral("android.permission.WRITE_SECURE_SETTINGS")},
++                  kQuickCommandTimeoutMs,
++                  {},
++                  [this, gen, targetPkg](int exitCode, const QString &stdoutText, const QString &stderrText, bool timedOut, const QString &startError) {
++                      if (m_generation != gen) {
++                          return;
++                      }
++                      if (timedOut || !startError.isEmpty() || exitCode != 0) {
++                          const QString detail = !startError.isEmpty() ? startError : (stderrText.trimmed().isEmpty() ? stdoutText.trimmed() : stderrText.trimmed());
++                          const QString msg = i18n("Failed to grant WRITE_SECURE_SETTINGS to %1: %2", targetPkg, detail);
++                          postNotification(i18n("ADB over Wi-Fi"), msg, true);
++                          Q_EMIT operationFinished(false, msg);
++                          return;
++                      }
++
++                      m_canToggleRemotely = true;
++                      Q_EMIT stateChanged();
++                      requestStatus();
++                      const QString okMsg = i18n("Granted WRITE_SECURE_SETTINGS to %1.", targetPkg);
++                      postNotification(i18n("ADB over Wi-Fi"), okMsg, false);
++                      Q_EMIT operationFinished(true, okMsg);
++                  });
++}
++
++void AdbWifiPlugin::receivePacket(const NetworkPacket &np)
++{
++    if (np.type() == PACKET_TYPE_ADBWIFI_PAIR) {
++        const AdbWifi::PairMessage pairMsg = AdbWifi::parsePairPacket(np);
++        if (!pairMsg.valid) {
++            qCWarning(KDECONNECT_PLUGIN_ADBWIFI) << "Rejected malformed adbwifi.pair packet";
++            return;
++        }
++        const bool changed = (m_pairingAvailable != pairMsg.active) || (m_pairingPort != pairMsg.pairingPort);
++        m_pairingAvailable = pairMsg.active;
++        m_pairingPort = pairMsg.pairingPort;
++        if (changed) {
++            Q_EMIT pairingChanged();
++        }
++        return;
++    }
++
++    if (np.type() != PACKET_TYPE_ADBWIFI_STATE) {
++        return;
++    }
++
++    const AdbWifi::StateMessage msg = AdbWifi::parseStatePacket(np);
++    if (!msg.valid) {
++        qCWarning(KDECONNECT_PLUGIN_ADBWIFI) << "Rejected malformed adbwifi.state packet";
++        return;
++    }
++
++    bool metaChanged = false;
++    if (m_canToggleRemotely != msg.canToggle) {
++        m_canToggleRemotely = msg.canToggle;
++        metaChanged = true;
++    }
++    if (!msg.packageName.isEmpty() && m_remotePackageName != msg.packageName) {
++        m_remotePackageName = msg.packageName;
++        metaChanged = true;
++    }
++    if (!msg.mdnsServiceName.isEmpty()) {
++        m_mdnsServiceName = msg.mdnsServiceName;
++    }
++
++    if (msg.state == QLatin1String("active")) {
++        m_phoneActiveOrManaged = true;
++        m_lastKnownRemotePort = msg.port;
++        m_pendingActionTimer->stop();
++
++        if (m_waitingForPhoneDisable) {
++            if (metaChanged) {
++                Q_EMIT stateChanged();
++            }
++            return;
++        }
++
++        const QString pinnedEndpoint = AdbWifi::formatEndpoint(device()->getLocalIpAddress(), msg.port);
++        if (pinnedEndpoint.isEmpty()) {
++            setState(QStringLiteral("error"), i18n("Peer device has no valid LAN IP address."));
++            return;
++        }
++
++        if (m_state == QLatin1String("connected") && m_activeEndpoint == pinnedEndpoint) {
++            if (metaChanged) {
++                Q_EMIT stateChanged();
++            }
++            return;
++        }
++
++        const QString oldEndpoint = m_activeEndpoint;
++        ++m_generation;
++        const quint64 gen = m_generation;
++        m_activeEndpoint = pinnedEndpoint;
++        setState(QStringLiteral("connecting"));
++
++        if (!oldEndpoint.isEmpty() && oldEndpoint != pinnedEndpoint) {
++            runAdbCommand({QStringLiteral("disconnect"), oldEndpoint},
++                          kQuickCommandTimeoutMs,
++                          {},
++                          [this, pinnedEndpoint, gen](int, const QString &, const QString &, bool, const QString &) {
++                              if (m_generation != gen) {
++                                  return;
++                              }
++                              connectToEndpoint(pinnedEndpoint, 0, gen);
++                          });
++        } else {
++            connectToEndpoint(pinnedEndpoint, 0, gen);
++        }
++        return;
++    }
++
++    if (msg.state == QLatin1String("enabling")) {
++        m_phoneActiveOrManaged = true;
++        if (!m_waitingForPhoneDisable && m_state != QLatin1String("connected")) {
++            setState(QStringLiteral("enabling"));
++        } else if (metaChanged) {
++            Q_EMIT stateChanged();
++        }
++        return;
++    }
++
++    if (msg.state == QLatin1String("awaiting_bssid_trust")) {
++        m_phoneActiveOrManaged = true;
++        if (!m_waitingForPhoneDisable) {
++            m_pendingActionTimer->start(kBssidTrustWaitTimeoutMs);
++            const QString promptMsg = i18n("Approve this Wi-Fi network in the Wireless Debugging prompt on your phone.");
++            setState(QStringLiteral("awaiting_bssid_trust"), promptMsg);
++            postNotification(i18n("ADB over Wi-Fi"), promptMsg, false);
++        } else if (metaChanged) {
++            Q_EMIT stateChanged();
++        }
++        return;
++    }
++
++    if (msg.state == QLatin1String("disabling")) {
++        if (m_state != QLatin1String("inactive")) {
++            setState(QStringLiteral("disabling"));
++        } else if (metaChanged) {
++            Q_EMIT stateChanged();
++        }
++        return;
++    }
++
++    if (msg.state == QLatin1String("inactive")) {
++        m_phoneActiveOrManaged = false;
++        m_lastKnownRemotePort = 0;
++        m_pendingActionTimer->stop();
++
++        const bool hadActiveEndpoint = !m_activeEndpoint.isEmpty();
++        const QString endpointToClose = m_activeEndpoint;
++        const QString mdnsToClose = m_mdnsServiceName;
++        const bool wasDisabling = m_waitingForPhoneDisable || (m_state == QLatin1String("disabling"));
++        m_waitingForPhoneDisable = false;
++
++        if (hadActiveEndpoint || wasDisabling) {
++            ++m_generation;
++            const quint64 gen = m_generation;
++            finalizeDesktopDisconnect(endpointToClose, mdnsToClose, gen);
++        } else {
++            setState(QStringLiteral("inactive"));
++            if (metaChanged) {
++                Q_EMIT stateChanged();
++            }
++        }
++        return;
++    }
++
++    if (msg.state == QLatin1String("error")) {
++        m_pendingActionTimer->stop();
++        m_waitingForPhoneDisable = false;
++        QString humanError = i18n("Phone reported an ADB over Wi-Fi error (%1).", msg.errorCode);
++        if (msg.errorCode == QLatin1String("permission_required")) {
++            humanError = i18n("Grant WRITE_SECURE_SETTINGS on the phone or enable Wireless Debugging manually.");
++        } else if (msg.errorCode == QLatin1String("developer_options_disabled")) {
++            humanError = i18n("Enable Developer Options on the phone before using ADB over Wi-Fi.");
++        } else if (msg.errorCode == QLatin1String("wifi_disconnected")) {
++            humanError = i18n("Connect the phone to Wi-Fi before enabling ADB over Wi-Fi.");
++        } else if (msg.errorCode == QLatin1String("port_discovery_timeout")) {
++            humanError = i18n("Timed out waiting for Android Wireless Debugging port discovery.");
++        }
++        setState(QStringLiteral("error"), humanError);
++        postNotification(i18n("ADB over Wi-Fi"), humanError, true);
++        Q_EMIT operationFinished(false, humanError);
++    }
++}
++
++void AdbWifiPlugin::connectToEndpoint(const QString &endpoint, int attempt, quint64 gen)
++{
++    if (m_generation != gen) {
++        return;
++    }
++
++    runAdbCommand({QStringLiteral("connect"), endpoint},
++                  kConnectTimeoutMs,
++                  {},
++                  [this, endpoint, attempt, gen](int exitCode, const QString &stdoutText, const QString &stderrText, bool timedOut, const QString &startError) {
++                      if (m_generation != gen) {
++                          return;
++                      }
++                      if (!startError.isEmpty() && !timedOut) {
++                          const QString msg = i18n("Failed to launch adb: %1", startError);
++                          setState(QStringLiteral("error"), msg);
++                          postNotification(i18n("ADB over Wi-Fi"), msg, true);
++                          Q_EMIT operationFinished(false, msg);
++                          return;
++                      }
++
++                      const AdbWifi::ConnectOutcome outcome = timedOut
++                          ? AdbWifi::ConnectOutcome::ConnectionRefused
++                          : AdbWifi::parseAdbConnectOutput(exitCode, stdoutText, stderrText);
++
++                      if (outcome == AdbWifi::ConnectOutcome::Connected || outcome == AdbWifi::ConnectOutcome::AlreadyConnected) {
++                          verifyConnectedState(endpoint, gen);
++                          return;
++                      }
++
++                      if (outcome == AdbWifi::ConnectOutcome::NeedsPairing) {
++                          const QString msg = i18n("This PC is not authorized for Wireless Debugging yet. Open Wireless Debugging pairing on the phone and enter the 6-digit code.");
++                          setState(QStringLiteral("needs_pairing"), msg);
++                          startPairing();
++                          postNotification(i18n("ADB over Wi-Fi"), msg, true);
++                          Q_EMIT operationFinished(false, msg);
++                          return;
++                      }
++
++                      if (outcome == AdbWifi::ConnectOutcome::ConnectionRefused && attempt + 1 < kMaxConnectAttempts) {
++                          const int delayMs = (attempt == 0) ? 400 : 800;
++                          m_retryTimer->disconnect(this);
++                          connect(m_retryTimer, &QTimer::timeout, this, [this, endpoint, attempt, gen]() {
++                              connectToEndpoint(endpoint, attempt + 1, gen);
++                          });
++                          m_retryTimer->start(delayMs);
++                          return;
++                      }
++
++                      const QString detail = timedOut ? i18n("connection timed out")
++                                                      : (stderrText.trimmed().isEmpty() ? stdoutText.trimmed() : stderrText.trimmed());
++                      const QString msg = i18n("Could not connect adb to %1: %2", endpoint, detail);
++                      setState(QStringLiteral("error"), msg);
++                      postNotification(i18n("ADB over Wi-Fi"), msg, true);
++                      Q_EMIT operationFinished(false, msg);
++                  });
++}
++
++void AdbWifiPlugin::verifyConnectedState(const QString &endpoint, quint64 gen)
++{
++    if (m_generation != gen) {
++        return;
++    }
++
++    runAdbCommand({QStringLiteral("-s"), endpoint, QStringLiteral("get-state")},
++                  kQuickCommandTimeoutMs,
++                  {},
++                  [this, endpoint, gen](int exitCode, const QString &stdoutText, const QString &stderrText, bool timedOut, const QString &startError) {
++                      if (m_generation != gen) {
++                          return;
++                      }
++                      if (timedOut || !startError.isEmpty()) {
++                          const QString msg = i18n("Connected to %1, but adb get-state timed out.", endpoint);
++                          setState(QStringLiteral("error"), msg);
++                          Q_EMIT operationFinished(false, msg);
++                          return;
++                      }
++
++                      const AdbWifi::DeviceState devState = AdbWifi::parseAdbGetStateOutput(exitCode, stdoutText, stderrText);
++                      if (devState == AdbWifi::DeviceState::Device) {
++                          m_activeEndpoint = endpoint;
++                          setState(QStringLiteral("connected"));
++                          const QString okMsg = i18n("ADB over Wi-Fi connected at %1", endpoint);
++                          postNotification(i18n("ADB over Wi-Fi"), okMsg, false);
++                          Q_EMIT operationFinished(true, okMsg);
++                          return;
++                      }
++
++                      if (devState == AdbWifi::DeviceState::Unauthorized || devState == AdbWifi::DeviceState::Authorizing) {
++                          const QString msg = i18n("ADB connected to %1, but the device requires wireless pairing or authorization.", endpoint);
++                          setState(QStringLiteral("needs_pairing"), msg);
++                          startPairing();
++                          postNotification(i18n("ADB over Wi-Fi"), msg, true);
++                          Q_EMIT operationFinished(false, msg);
++                          return;
++                      }
++
++                      const QString msg = i18n("ADB transport %1 is not ready (offline).", endpoint);
++                      setState(QStringLiteral("error"), msg);
++                      postNotification(i18n("ADB over Wi-Fi"), msg, true);
++                      Q_EMIT operationFinished(false, msg);
++                  });
++}
++
++void AdbWifiPlugin::beginPhoneFirstDisable(quint64 gen)
++{
++    const QString endpointToClose = m_activeEndpoint;
++    const QString mdnsToClose = m_mdnsServiceName;
++
++    auto sendDisableAndWait = [this, endpointToClose, mdnsToClose, gen]() {
++        if (m_generation != gen) {
++            return;
++        }
++        if (device() && device()->isReachable()) {
++            m_waitingForPhoneDisable = true;
++            sendRequestAction(QStringLiteral("disable"));
++            m_pendingActionTimer->start(kDisableWaitTimeoutMs);
++        } else {
++            finalizeDesktopDisconnect(endpointToClose, mdnsToClose, gen);
++        }
++    };
++
++    if (!endpointToClose.isEmpty() && !m_adbPath.isEmpty()) {
++        // Best-effort device-scoped reverse forward cleanup before stopping phone adbd.
++        runAdbCommand({QStringLiteral("-s"), endpointToClose, QStringLiteral("reverse"), QStringLiteral("--remove-all")},
++                      kReverseRemoveTimeoutMs,
++                      {},
++                      [sendDisableAndWait](int, const QString &, const QString &, bool, const QString &) {
++                          sendDisableAndWait();
++                      });
++    } else {
++        sendDisableAndWait();
++    }
++}
++
++void AdbWifiPlugin::finalizeDesktopDisconnect(const QString &endpointToDisconnect, const QString &mdnsServiceName, quint64 gen)
++{
++    if (m_generation != gen) {
++        return;
++    }
++
++    m_activeEndpoint.clear();
++    m_mdnsServiceName.clear();
++
++    if (endpointToDisconnect.isEmpty() || m_adbPath.isEmpty()) {
++        inspectDevicesAndMaybeKillServer(endpointToDisconnect, mdnsServiceName, gen);
++        return;
++    }
++
++    runAdbCommand({QStringLiteral("disconnect"), endpointToDisconnect},
++                  kQuickCommandTimeoutMs,
++                  {},
++                  [this, endpointToDisconnect, mdnsServiceName, gen](int, const QString &, const QString &, bool, const QString &) {
++                      if (m_generation != gen) {
++                          return;
++                      }
++                      inspectDevicesAndMaybeKillServer(endpointToDisconnect, mdnsServiceName, gen);
++                  });
++}
++
++void AdbWifiPlugin::inspectDevicesAndMaybeKillServer(const QString &disconnectedEndpoint, const QString &mdnsServiceName, quint64 gen)
++{
++    if (m_generation != gen) {
++        return;
++    }
++
++    const bool needDeviceCheck = !m_adbPath.isEmpty() && (m_killServerWhenIdle || AdbWifi::isValidMdnsServiceName(mdnsServiceName));
++    if (!needDeviceCheck) {
++        setState(QStringLiteral("inactive"));
++        const QString msg = i18n("ADB over Wi-Fi disconnected.");
++        Q_EMIT operationFinished(true, msg);
++        return;
++    }
++
++    runAdbCommand({QStringLiteral("devices")},
++                  kQuickCommandTimeoutMs,
++                  {},
++                  [this, disconnectedEndpoint, mdnsServiceName, gen](int exitCode, const QString &stdoutText, const QString &, bool timedOut, const QString &startError) {
++                      if (m_generation != gen) {
++                          return;
++                      }
++                      if (timedOut || !startError.isEmpty() || exitCode != 0) {
++                          setState(QStringLiteral("inactive"));
++                          Q_EMIT operationFinished(true, i18n("ADB over Wi-Fi disconnected."));
++                          return;
++                      }
++
++                      const QList<AdbWifi::AdbDeviceEntry> devices = AdbWifi::parseAdbDevicesOutput(stdoutText);
++                      const QString mdnsSerial = AdbWifi::findMatchingMdnsSerial(devices, mdnsServiceName);
++
++                      auto finishOrKillServer = [this, devices, disconnectedEndpoint, mdnsSerial, gen]() {
++                          if (m_generation != gen) {
++                              return;
++                          }
++                          QStringList excluded;
++                          if (!disconnectedEndpoint.isEmpty()) {
++                              excluded.append(disconnectedEndpoint);
++                          }
++                          if (!mdnsSerial.isEmpty()) {
++                              excluded.append(mdnsSerial);
++                          }
++                          if (m_killServerWhenIdle && !AdbWifi::hasOtherConnectedDevices(devices, excluded)) {
++                              runAdbCommand({QStringLiteral("kill-server")},
++                                            kQuickCommandTimeoutMs,
++                                            {},
++                                            [this, gen](int, const QString &, const QString &, bool, const QString &) {
++                                                if (m_generation != gen) {
++                                                    return;
++                                                }
++                                                setState(QStringLiteral("inactive"));
++                                                Q_EMIT operationFinished(true, i18n("ADB over Wi-Fi disconnected and idle adb server stopped."));
++                                            });
++                              return;
++                          }
++                          setState(QStringLiteral("inactive"));
++                          Q_EMIT operationFinished(true, i18n("ADB over Wi-Fi disconnected."));
++                      };
++
++                      if (!mdnsSerial.isEmpty()) {
++                          runAdbCommand({QStringLiteral("disconnect"), mdnsSerial},
++                                        kQuickCommandTimeoutMs,
++                                        {},
++                                        [finishOrKillServer](int, const QString &, const QString &, bool, const QString &) {
++                                            finishOrKillServer();
++                                        });
++                      } else {
++                          finishOrKillServer();
++                      }
++                  });
++}
++
++void AdbWifiPlugin::onPendingActionTimeout()
++{
++    if (m_waitingForPhoneDisable) {
++        m_waitingForPhoneDisable = false;
++        const QString endpointToClose = m_activeEndpoint;
++        const QString mdnsToClose = m_mdnsServiceName;
++        const quint64 gen = m_generation;
++        finalizeDesktopDisconnect(endpointToClose, mdnsToClose, gen);
++        return;
++    }
++
++    if (m_state == QLatin1String("enabling") || m_state == QLatin1String("awaiting_bssid_trust")) {
++        const QString msg = i18n("Timed out waiting for the phone to activate Wireless Debugging.");
++        setState(QStringLiteral("error"), msg);
++        postNotification(i18n("ADB over Wi-Fi"), msg, true);
++        Q_EMIT operationFinished(false, msg);
++    }
++}
++
++void AdbWifiPlugin::onAboutToQuit()
++{
++    performSyncShutdownCleanup();
++}
++
++void AdbWifiPlugin::onSystemPrepareForSleepOrShutdown(bool active)
++{
++    if (!active) {
++        return;
++    }
++    if (!m_activeEndpoint.isEmpty() || m_phoneActiveOrManaged) {
++        disableAdbWifi();
++    }
++}
++
++void AdbWifiPlugin::performSyncShutdownCleanup()
++{
++    ++m_generation;
++    m_pendingActionTimer->stop();
++    m_waitingForPhoneDisable = false;
++    cancelActiveProcess();
++
++    if (m_phoneActiveOrManaged && device() && device()->isReachable()) {
++        sendRequestAction(QStringLiteral("disable"));
++        m_phoneActiveOrManaged = false;
++    }
++
++    const QString endpointToClose = m_activeEndpoint;
++    m_activeEndpoint.clear();
++    m_mdnsServiceName.clear();
++
++    if (!endpointToClose.isEmpty() && !m_adbPath.isEmpty()) {
++        QProcess proc;
++#ifdef Q_OS_UNIX
++        proc.setUnixProcessParameters(QProcess::UnixProcessFlag::CloseFileDescriptors);
++#endif
++        proc.start(m_adbPath, {QStringLiteral("disconnect"), endpointToClose});
++        if (!proc.waitForFinished(kSyncShutdownTimeoutMs)) {
++            proc.kill();
++            proc.waitForFinished(300);
++        }
++    }
++}
++
++void AdbWifiPlugin::postNotification(const QString &title, const QString &body, bool isError)
++{
++    auto *notif = new KNotification(isError ? QStringLiteral("error") : QStringLiteral("notification"));
++    notif->setComponentName(QStringLiteral("kdeconnect"));
++    notif->setTitle(title);
++    notif->setText(body);
++    notif->sendEvent();
++}
++
++#include "adbwifiplugin.moc"
++#include "moc_adbwifiplugin.cpp"
+diff --git a/plugins/adb_wifi/adbwifiplugin.h b/plugins/adb_wifi/adbwifiplugin.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..23bf66870160d76e337b785fe81306fc3f4da0de
+--- /dev/null
++++ b/plugins/adb_wifi/adbwifiplugin.h
+@@ -0,0 +1,111 @@
++/**
++ * SPDX-FileCopyrightText: 2026 Dmitriy Volkov <dennshield@duck.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++#pragma once
++
++#include <QByteArray>
++#include <QString>
++#include <QStringList>
++
++#include <functional>
++
++#include <core/kdeconnectplugin.h>
++
++#include "adbwifilogic.h"
++
++class QProcess;
++class QTimer;
++
++class AdbWifiPlugin : public KdeConnectPlugin
++{
++    Q_OBJECT
++    Q_CLASSINFO("D-Bus Interface", "org.kde.kdeconnect.device.adbwifi")
++    Q_PROPERTY(bool active READ active NOTIFY stateChanged)
++    Q_PROPERTY(bool busy READ busy NOTIFY stateChanged)
++    Q_PROPERTY(QString state READ state NOTIFY stateChanged)
++    Q_PROPERTY(QString endpoint READ endpoint NOTIFY stateChanged)
++    Q_PROPERTY(bool adbAvailable READ adbAvailable NOTIFY stateChanged)
++    Q_PROPERTY(bool canToggleRemotely READ canToggleRemotely NOTIFY stateChanged)
++    Q_PROPERTY(bool pairingAvailable READ pairingAvailable NOTIFY pairingChanged)
++    Q_PROPERTY(int pairingPort READ pairingPort NOTIFY pairingChanged)
++    Q_PROPERTY(QString remotePackageName READ remotePackageName NOTIFY stateChanged)
++    Q_PROPERTY(QString lastError READ lastError NOTIFY stateChanged)
++
++public:
++    explicit AdbWifiPlugin(QObject *parent, const QVariantList &args);
++    ~AdbWifiPlugin() override;
++
++    void receivePacket(const NetworkPacket &np) override;
++    void connected() override;
++    QString dbusPath() const override;
++
++    bool active() const;
++    bool busy() const;
++    QString state() const;
++    QString endpoint() const;
++    bool adbAvailable() const;
++    bool canToggleRemotely() const;
++    bool pairingAvailable() const;
++    int pairingPort() const;
++    QString remotePackageName() const;
++    QString lastError() const;
++
++    Q_SCRIPTABLE void enableAdbWifi();
++    Q_SCRIPTABLE void disableAdbWifi();
++    Q_SCRIPTABLE void toggleAdbWifi();
++    Q_SCRIPTABLE void requestStatus();
++    Q_SCRIPTABLE void startPairing();
++    Q_SCRIPTABLE void stopPairing();
++    Q_SCRIPTABLE void pairWithCode(const QString &code);
++    Q_SCRIPTABLE void grantWriteSecureSettings();
++
++Q_SIGNALS:
++    Q_SCRIPTABLE void stateChanged();
++    Q_SCRIPTABLE void pairingChanged();
++    Q_SCRIPTABLE void operationFinished(bool success, const QString &message);
++
++private Q_SLOTS:
++    void onConfigChanged();
++    void onAboutToQuit();
++    void onSystemPrepareForSleepOrShutdown(bool active);
++    void onPendingActionTimeout();
++
++private:
++    using AdbCommandCallback = std::function<void(int exitCode, const QString &stdoutText, const QString &stderrText, bool timedOut, const QString &startError)>;
++
++    void refreshAdbExecutable();
++    void sendRequestAction(const QString &action);
++    void setState(const QString &newState, const QString &errorMessage = {});
++    void cancelActiveProcess();
++    void runAdbCommand(const QStringList &args, int timeoutMs, const QByteArray &stdinData, AdbCommandCallback callback);
++    void connectToEndpoint(const QString &endpoint, int attempt, quint64 gen);
++    void verifyConnectedState(const QString &endpoint, quint64 gen);
++    void beginPhoneFirstDisable(quint64 gen);
++    void finalizeDesktopDisconnect(const QString &endpointToDisconnect, const QString &mdnsServiceName, quint64 gen);
++    void inspectDevicesAndMaybeKillServer(const QString &disconnectedEndpoint, const QString &mdnsServiceName, quint64 gen);
++    void postNotification(const QString &title, const QString &body, bool isError);
++    void performSyncShutdownCleanup();
++
++    QString m_adbPath;
++    QString m_state = QStringLiteral("inactive");
++    QString m_activeEndpoint;
++    QString m_lastError;
++    QString m_remotePackageName;
++    QString m_mdnsServiceName;
++    bool m_canToggleRemotely = false;
++    bool m_phoneActiveOrManaged = false;
++    bool m_killServerWhenIdle = false;
++    bool m_waitingForPhoneDisable = false;
++    bool m_pairingAvailable = false;
++    int m_pairingPort = 0;
++    int m_lastKnownRemotePort = 0;
++    quint64 m_generation = 0;
++
++    QProcess *m_activeProcess = nullptr;
++    QTimer *m_processTimer = nullptr;
++    QTimer *m_pendingActionTimer = nullptr;
++    QTimer *m_retryTimer = nullptr;
++};
+diff --git a/plugins/adb_wifi/adbwifitest.cpp b/plugins/adb_wifi/adbwifitest.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a8b56cc59258b6c52e353d5b33c2695a7941232f
+--- /dev/null
++++ b/plugins/adb_wifi/adbwifitest.cpp
+@@ -0,0 +1,214 @@
++/**
++ * SPDX-FileCopyrightText: 2026 Dmitriy Volkov <dennshield@duck.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++#include <QHostAddress>
++#include <QTest>
++
++#include "adbwifilogic.h"
++
++class AdbWifiTest : public QObject
++{
++    Q_OBJECT
++
++private Q_SLOTS:
++    void testPeerAddressValidationAndFormatting();
++    void testPortValidation();
++    void testStatePacketIgnoresInjectedIpAndValidatesBounds();
++    void testPairPacketValidation();
++    void testAdbConnectOutputParsing();
++    void testAdbGetStateAndDevicesParsing();
++    void testPairingCodeAndAllowlists();
++};
++
++void AdbWifiTest::testPeerAddressValidationAndFormatting()
++{
++    // Reject null, loopback, multicast, broadcast, and unspecified addresses.
++    QVERIFY(!AdbWifi::isSafePeerAddress(QHostAddress()));
++    QVERIFY(!AdbWifi::isSafePeerAddress(QHostAddress::LocalHost));
++    QVERIFY(!AdbWifi::isSafePeerAddress(QHostAddress::LocalHostIPv6));
++    QVERIFY(!AdbWifi::isSafePeerAddress(QHostAddress::AnyIPv4));
++    QVERIFY(!AdbWifi::isSafePeerAddress(QHostAddress::AnyIPv6));
++    QVERIFY(!AdbWifi::isSafePeerAddress(QHostAddress(0xE00000FBu))); // multicast
++    QVERIFY(!AdbWifi::isSafePeerAddress(QHostAddress::Broadcast));
++    QVERIFY(!AdbWifi::isSafePeerAddress(QHostAddress(QStringLiteral("::ffff:7f00:1"))));
++
++    // Accept normal LAN IPv4 and IPv4-mapped IPv6 normalized to IPv4.
++    const QHostAddress lanV4(0xC633642Au);
++    const QString lanV4Str = lanV4.toString();
++    QVERIFY(AdbWifi::isSafePeerAddress(lanV4));
++    QCOMPARE(AdbWifi::formatEndpoint(lanV4, 37891), lanV4Str + QStringLiteral(":37891"));
++
++    const QHostAddress mappedV4(QStringLiteral("::ffff:c633:642a"));
++    QVERIFY(AdbWifi::isSafePeerAddress(mappedV4));
++    QCOMPARE(AdbWifi::formatEndpoint(mappedV4, 41234), lanV4Str + QStringLiteral(":41234"));
++
++    // Accept IPv6 with bracket notation and validate scopeId strictly.
++    QHostAddress v6(QStringLiteral("2001:db8::42"));
++    QVERIFY(AdbWifi::isSafePeerAddress(v6));
++    QCOMPARE(AdbWifi::formatEndpoint(v6, 44444), QStringLiteral("[2001:db8::42]:44444"));
++
++    QHostAddress badScope(QStringLiteral("fe80::1"));
++    badScope.setScopeId(QStringLiteral("eth0;rm -rf /"));
++    QVERIFY(!AdbWifi::isSafePeerAddress(badScope));
++    QVERIFY(AdbWifi::formatEndpoint(badScope, 44444).isEmpty());
++
++    QHostAddress goodScope(QStringLiteral("fe80::1"));
++    goodScope.setScopeId(QStringLiteral("wlan0"));
++    QVERIFY(AdbWifi::isSafePeerAddress(goodScope));
++    QCOMPARE(AdbWifi::formatEndpoint(goodScope, 44444), QStringLiteral("[fe80::1%wlan0]:44444"));
++}
++
++void AdbWifiTest::testPortValidation()
++{
++    QVERIFY(!AdbWifi::isValidPort(-1));
++    QVERIFY(!AdbWifi::isValidPort(0));
++    QVERIFY(!AdbWifi::isValidPort(22));
++    QVERIFY(!AdbWifi::isValidPort(1023));
++    QVERIFY(AdbWifi::isValidPort(1024));
++    QVERIFY(AdbWifi::isValidPort(37891));
++    QVERIFY(AdbWifi::isValidPort(65535));
++    QVERIFY(!AdbWifi::isValidPort(65536));
++}
++
++void AdbWifiTest::testStatePacketIgnoresInjectedIpAndValidatesBounds()
++{
++    NetworkPacket activePkt(PACKET_TYPE_ADBWIFI_STATE);
++    activePkt.set(QStringLiteral("state"), QStringLiteral("active"));
++    activePkt.set(QStringLiteral("port"), 39123);
++    activePkt.set(QStringLiteral("ip"), QHostAddress(QHostAddress::LocalHost).toString());
++    activePkt.set(QStringLiteral("host"), QStringLiteral("localfilesystem:/tmp/evil"));
++    activePkt.set(QStringLiteral("canToggle"), true);
++    activePkt.set(QStringLiteral("managed"), true);
++    activePkt.set(QStringLiteral("packageName"), QStringLiteral("org.kde.kdeconnect_tp.debug"));
++    activePkt.set(QStringLiteral("mdnsServiceName"), QStringLiteral("adb-TEST1234-aBcDeF"));
++
++    const AdbWifi::StateMessage parsed = AdbWifi::parseStatePacket(activePkt);
++    QVERIFY(parsed.valid);
++    QCOMPARE(parsed.state, QStringLiteral("active"));
++    QCOMPARE(parsed.port, 39123);
++    QVERIFY(parsed.canToggle);
++    QVERIFY(parsed.managed);
++    QCOMPARE(parsed.packageName, QStringLiteral("org.kde.kdeconnect_tp.debug"));
++    QCOMPARE(parsed.mdnsServiceName, QStringLiteral("adb-TEST1234-aBcDeF"));
++
++    // Active state with privileged or string port must be rejected.
++    NetworkPacket badPort(PACKET_TYPE_ADBWIFI_STATE);
++    badPort.set(QStringLiteral("state"), QStringLiteral("active"));
++    badPort.set(QStringLiteral("port"), 80);
++    QVERIFY(!AdbWifi::parseStatePacket(badPort).valid);
++
++    NetworkPacket strPort(PACKET_TYPE_ADBWIFI_STATE);
++    strPort.set(QStringLiteral("state"), QStringLiteral("active"));
++    strPort.set(QStringLiteral("port"), QStringLiteral("39123"));
++    QVERIFY(!AdbWifi::parseStatePacket(strPort).valid);
++
++    // Unknown packageName or malicious mdnsServiceName must be dropped cleanly.
++    NetworkPacket untrustedMeta(PACKET_TYPE_ADBWIFI_STATE);
++    untrustedMeta.set(QStringLiteral("state"), QStringLiteral("inactive"));
++    untrustedMeta.set(QStringLiteral("packageName"), QStringLiteral("com.evil.pkg;id"));
++    untrustedMeta.set(QStringLiteral("mdnsServiceName"), QStringLiteral("--kill-server"));
++    const AdbWifi::StateMessage cleaned = AdbWifi::parseStatePacket(untrustedMeta);
++    QVERIFY(cleaned.valid);
++    QVERIFY(cleaned.packageName.isEmpty());
++    QVERIFY(cleaned.mdnsServiceName.isEmpty());
++}
++
++void AdbWifiTest::testPairPacketValidation()
++{
++    NetworkPacket validPair(PACKET_TYPE_ADBWIFI_PAIR);
++    validPair.set(QStringLiteral("active"), true);
++    validPair.set(QStringLiteral("pairingPort"), 40123);
++    const AdbWifi::PairMessage parsed = AdbWifi::parsePairPacket(validPair);
++    QVERIFY(parsed.valid);
++    QVERIFY(parsed.active);
++    QCOMPARE(parsed.pairingPort, 40123);
++
++    NetworkPacket invalidPair(PACKET_TYPE_ADBWIFI_PAIR);
++    invalidPair.set(QStringLiteral("active"), true);
++    invalidPair.set(QStringLiteral("pairingPort"), 22);
++    QVERIFY(!AdbWifi::parsePairPacket(invalidPair).valid);
++
++    NetworkPacket inactivePair(PACKET_TYPE_ADBWIFI_PAIR);
++    inactivePair.set(QStringLiteral("active"), false);
++    const AdbWifi::PairMessage inactiveParsed = AdbWifi::parsePairPacket(inactivePair);
++    QVERIFY(inactiveParsed.valid);
++    QVERIFY(!inactiveParsed.active);
++    QCOMPARE(inactiveParsed.pairingPort, 0);
++}
++
++void AdbWifiTest::testAdbConnectOutputParsing()
++{
++    const QString ep = QHostAddress(0xC633642Au).toString() + QStringLiteral(":37891");
++    // AOSP adb connect returns exit code 0 even on failures.
++    QCOMPARE(AdbWifi::parseAdbConnectOutput(0, QStringLiteral("connected to %1\n").arg(ep), {}),
++             AdbWifi::ConnectOutcome::Connected);
++    QCOMPARE(AdbWifi::parseAdbConnectOutput(0, QStringLiteral("already connected to %1\n").arg(ep), {}),
++             AdbWifi::ConnectOutcome::AlreadyConnected);
++    QCOMPARE(AdbWifi::parseAdbConnectOutput(0, QStringLiteral("failed to authenticate to %1\n").arg(ep), {}),
++             AdbWifi::ConnectOutcome::NeedsPairing);
++    QCOMPARE(AdbWifi::parseAdbConnectOutput(0, QStringLiteral("failed to connect to '%1': Connection refused\n").arg(ep), {}),
++             AdbWifi::ConnectOutcome::ConnectionRefused);
++    QCOMPARE(AdbWifi::parseAdbConnectOutput(0, QStringLiteral("cannot connect to %1: Connection refused\n").arg(ep), {}),
++             AdbWifi::ConnectOutcome::ConnectionRefused);
++    QCOMPARE(AdbWifi::parseAdbConnectOutput(0, QStringLiteral("failed to resolve host: 'bad': Name or service not known\n"), {}),
++             AdbWifi::ConnectOutcome::Error);
++    QCOMPARE(AdbWifi::parseAdbConnectOutput(1, {}, QStringLiteral("error: protocol fault\n")),
++             AdbWifi::ConnectOutcome::Error);
++}
++
++void AdbWifiTest::testAdbGetStateAndDevicesParsing()
++{
++    const QString ep = QHostAddress(0xC633642Au).toString() + QStringLiteral(":37891");
++    QCOMPARE(AdbWifi::parseAdbGetStateOutput(0, QStringLiteral("device\n"), {}), AdbWifi::DeviceState::Device);
++    QCOMPARE(AdbWifi::parseAdbGetStateOutput(1, {}, QStringLiteral("error: device unauthorized.\n")), AdbWifi::DeviceState::Unauthorized);
++    QCOMPARE(AdbWifi::parseAdbGetStateOutput(1, {}, QStringLiteral("error: device offline\n")), AdbWifi::DeviceState::Offline);
++
++    const QString devicesOut = QStringLiteral(
++                                   "* daemon not running; starting now at tcp:5037\n"
++                                   "* daemon started successfully\n"
++                                   "List of devices attached\n"
++                                   "USB123456\tdevice\n"
++                                   "%1\tdevice\n"
++                                   "adb-TEST1234-aBcDeF._adb-tls-connect._tcp\tdevice\n")
++                                   .arg(ep);
++
++    const QList<AdbWifi::AdbDeviceEntry> devices = AdbWifi::parseAdbDevicesOutput(devicesOut);
++    QCOMPARE(devices.size(), 3);
++    QCOMPARE(AdbWifi::findMatchingMdnsSerial(devices, QStringLiteral("adb-TEST1234-aBcDeF")),
++             QStringLiteral("adb-TEST1234-aBcDeF._adb-tls-connect._tcp"));
++
++    // USB device remains attached -> must block kill-server!
++    QVERIFY(AdbWifi::hasOtherConnectedDevices(devices, {ep, QStringLiteral("adb-TEST1234-aBcDeF._adb-tls-connect._tcp")}));
++
++    // Only our Wi-Fi transport present -> safe to kill-server when user enabled killServerWhenIdle.
++    const QList<AdbWifi::AdbDeviceEntry> onlyWifi = AdbWifi::parseAdbDevicesOutput(
++        QStringLiteral("List of devices attached\n%1\tdevice\n").arg(ep));
++    QVERIFY(!AdbWifi::hasOtherConnectedDevices(onlyWifi, {ep}));
++}
++
++void AdbWifiTest::testPairingCodeAndAllowlists()
++{
++    QVERIFY(AdbWifi::isValidPairingCode(QStringLiteral("012345")));
++    QVERIFY(AdbWifi::isValidPairingCode(QStringLiteral("999999")));
++    QVERIFY(!AdbWifi::isValidPairingCode(QStringLiteral("12345")));
++    QVERIFY(!AdbWifi::isValidPairingCode(QStringLiteral("1234567")));
++    QVERIFY(!AdbWifi::isValidPairingCode(QStringLiteral("12345a")));
++    QVERIFY(!AdbWifi::isValidPairingCode(QStringLiteral("--help")));
++
++    QVERIFY(AdbWifi::isAllowedAndroidPackage(QStringLiteral("org.kde.kdeconnect_tp")));
++    QVERIFY(AdbWifi::isAllowedAndroidPackage(QStringLiteral("org.kde.kdeconnect_tp.debug")));
++    QVERIFY(!AdbWifi::isAllowedAndroidPackage(QStringLiteral("com.example.other")));
++    QVERIFY(!AdbWifi::isAllowedAndroidPackage(QStringLiteral("org.kde.kdeconnect_tp;id")));
++
++    const QStringList paths = AdbWifi::candidateAdbPaths(QStringLiteral("/usr/bin/adb"), QStringLiteral("/opt/sdk"), QStringLiteral("/opt/sdk"));
++    QCOMPARE(paths.size(), 2);
++    QCOMPARE(paths.at(0), QStringLiteral("/usr/bin/adb"));
++    QCOMPARE(paths.at(1), QStringLiteral("/opt/sdk/platform-tools/adb"));
++}
++
++QTEST_MAIN(AdbWifiTest)
++
++#include "adbwifitest.moc"
+diff --git a/plugins/adb_wifi/kdeconnect_adbwifi.json b/plugins/adb_wifi/kdeconnect_adbwifi.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..5ee5d602f256bf5e76c8a1293195d90e8da574e1
+--- /dev/null
++++ b/plugins/adb_wifi/kdeconnect_adbwifi.json
+@@ -0,0 +1,23 @@
++{
++    "$schema": "../kdeconnect.schema.json",
++    "KPlugin": {
++        "Authors": [
++            {
++                "Email": "dennshield@duck.com",
++                "Name": "Dmitriy Volkov"
++            }
++        ],
++        "Description": "Activate Android Wireless Debugging and connect adb automatically over Wi-Fi",
++        "EnabledByDefault": false,
++        "Icon": "network-wireless",
++        "License": "GPL",
++        "Name": "ADB over Wi-Fi"
++    },
++    "X-KdeConnect-OutgoingPacketType": [
++        "kdeconnect.adbwifi.request"
++    ],
++    "X-KdeConnect-SupportedPacketType": [
++        "kdeconnect.adbwifi.state",
++        "kdeconnect.adbwifi.pair"
++    ]
++}
+diff --git a/plugins/adb_wifi/kdeconnect_adbwifi.json.license b/plugins/adb_wifi/kdeconnect_adbwifi.json.license
+new file mode 100644
+index 0000000000000000000000000000000000000000..1c50499b0246e053a76597cf05661d0729bb2faa
+--- /dev/null
++++ b/plugins/adb_wifi/kdeconnect_adbwifi.json.license
+@@ -0,0 +1,2 @@
++SPDX-FileCopyrightText: 2026 Dmitriy Volkov <dennshield@duck.com>
++SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
+diff --git a/plugins/adb_wifi/kdeconnect_adbwifi_config.qml b/plugins/adb_wifi/kdeconnect_adbwifi_config.qml
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c792ed3bb7037054ea4a8875e0513b0f0536fa0
+--- /dev/null
++++ b/plugins/adb_wifi/kdeconnect_adbwifi_config.qml
+@@ -0,0 +1,146 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Dmitriy Volkov <dennshield@duck.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++import QtQuick
++import QtQuick.Controls as QQC2
++import QtQuick.Layouts
++import org.kde.kdeconnect 1.0
++import org.kde.kirigami as Kirigami
++
++Kirigami.ScrollablePage {
++    id: root
++
++    property string device
++
++    readonly property var adbWifiIface: AdbWifiDbusInterfaceFactory.create(root.device)
++
++    function loadValues() {
++        killServerCheck.checked = config.getBool("killServerWhenIdle", false)
++    }
++
++    Component.onCompleted: {
++        loadValues()
++        if (adbWifiIface) {
++            adbWifiIface.requestStatus()
++        }
++    }
++
++    Kirigami.FormLayout {
++        KdeConnectPluginConfig {
++            id: config
++            deviceId: root.device
++            pluginName: "kdeconnect_adbwifi"
++            onConfigChanged: root.loadValues()
++        }
++
++        QQC2.Label {
++            Kirigami.FormData.label: i18nd("kdeconnect-plugins", "Desktop adb binary:")
++            text: (adbWifiIface && adbWifiIface.adbAvailable)
++                ? i18nd("kdeconnect-plugins", "Available")
++                : i18nd("kdeconnect-plugins", "Not found (install adb or Android Platform Tools)")
++        }
++
++        QQC2.Label {
++            Kirigami.FormData.label: i18nd("kdeconnect-plugins", "Connection status:")
++            text: {
++                if (!adbWifiIface) {
++                    return i18nd("kdeconnect-plugins", "Unavailable")
++                }
++                if (adbWifiIface.active && adbWifiIface.endpoint.length > 0) {
++                    return i18nd("kdeconnect-plugins", "Connected (%1)", adbWifiIface.endpoint)
++                }
++                return adbWifiIface.state
++            }
++        }
++
++        QQC2.Label {
++            Kirigami.FormData.label: i18nd("kdeconnect-plugins", "Remote toggle permission:")
++            text: (adbWifiIface && adbWifiIface.canToggleRemotely)
++                ? i18nd("kdeconnect-plugins", "Granted (WRITE_SECURE_SETTINGS)")
++                : i18nd("kdeconnect-plugins", "Manual fallback (grant WRITE_SECURE_SETTINGS once via adb)")
++        }
++
++        QQC2.CheckBox {
++            id: killServerCheck
++            text: i18nd("kdeconnect-plugins", "Stop local adb server (adb kill-server) on deactivation when no other ADB devices remain")
++            onClicked: config.set("killServerWhenIdle", checked)
++        }
++
++        QQC2.Label {
++            Layout.fillWidth: true
++            wrapMode: Text.WordWrap
++            font: Kirigami.Theme.smallFont
++            opacity: 0.75
++            text: i18nd("kdeconnect-plugins", "Disabled by default so USB devices and Android emulators are never interrupted. Deactivation always stops Wireless Debugging on the phone first and disconnects only this Wi-Fi endpoint.")
++        }
++
++        Kirigami.Separator {
++            Kirigami.FormData.isSection: true
++            Kirigami.FormData.label: i18nd("kdeconnect-plugins", "First-Time Wireless Pairing and Grant")
++        }
++
++        RowLayout {
++            Kirigami.FormData.label: i18nd("kdeconnect-plugins", "Pairing listener:")
++
++            QQC2.Button {
++                text: (adbWifiIface && adbWifiIface.pairingAvailable)
++                    ? i18nd("kdeconnect-plugins", "Stop listening (port %1)", adbWifiIface.pairingPort)
++                    : i18nd("kdeconnect-plugins", "Watch for phone pairing port")
++                icon.name: "network-wireless"
++                enabled: adbWifiIface && adbWifiIface.adbAvailable
++                onClicked: {
++                    if (adbWifiIface.pairingAvailable) {
++                        adbWifiIface.stopPairing()
++                    } else {
++                        adbWifiIface.startPairing()
++                    }
++                }
++            }
++        }
++
++        RowLayout {
++            Kirigami.FormData.label: i18nd("kdeconnect-plugins", "6-digit pairing code:")
++
++            QQC2.TextField {
++                id: pinField
++                placeholderText: "123456"
++                maximumLength: 6
++                inputMethodHints: Qt.ImhDigitsOnly
++                enabled: adbWifiIface && adbWifiIface.pairingAvailable
++            }
++
++            QQC2.Button {
++                text: i18nd("kdeconnect-plugins", "Pair")
++                icon.name: "dialog-ok"
++                enabled: adbWifiIface && adbWifiIface.pairingAvailable && pinField.text.trim().length === 6
++                onClicked: {
++                    adbWifiIface.pairWithCode(pinField.text.trim())
++                    pinField.text = ""
++                }
++            }
++        }
++
++        QQC2.Button {
++            text: i18nd("kdeconnect-plugins", "Grant WRITE_SECURE_SETTINGS via active ADB")
++            icon.name: "security-high"
++            enabled: adbWifiIface && adbWifiIface.active && !adbWifiIface.canToggleRemotely && adbWifiIface.remotePackageName.length > 0
++            onClicked: adbWifiIface.grantWriteSecureSettings()
++        }
++
++        QQC2.TextField {
++            Kirigami.FormData.label: i18nd("kdeconnect-plugins", "Manual grant command:")
++            Layout.fillWidth: true
++            readOnly: true
++            font.family: "monospace"
++            text: {
++                const pkg = (adbWifiIface && adbWifiIface.remotePackageName.length > 0)
++                    ? adbWifiIface.remotePackageName
++                    : "org.kde.kdeconnect_tp"
++                return "adb shell pm grant " + pkg + " android.permission.WRITE_SECURE_SETTINGS"
++            }
++        }
++    }
++}

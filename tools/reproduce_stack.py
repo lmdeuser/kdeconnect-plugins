@@ -43,6 +43,7 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_VERSION = 1
+DEFAULT_EBUILD_VERSION = "27.03.70_p2-r1"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 EXPECTED_URLS = {
     "desktop": "https://invent.kde.org/network/kdeconnect-kde.git",
@@ -385,7 +386,7 @@ def apply_locked_target(
     emit_deb_source: Path | None = None,
     obs_rev: int = 1,
     emit_gentoo_overlay: Path | None = None,
-    gentoo_ebuild_version: str = "27.03.70_p2",
+    gentoo_ebuild_version: str = DEFAULT_EBUILD_VERSION,
     check_compliance: bool = True,
 ) -> dict:
     """Reproduce a verified locked target checkout (and optional Debian/Gentoo packaging)."""
@@ -534,8 +535,8 @@ def main() -> int:
     )
     out_p.add_argument(
         "--gentoo-ebuild-version",
-        default="27.03.70_p2",
-        help="Ebuild version for --emit-gentoo-overlay (default: 27.03.70_p2)",
+        default=DEFAULT_EBUILD_VERSION,
+        help="Ebuild version for --emit-gentoo-overlay (default: %(default)s)",
     )
 
     args = parser.parse_args()

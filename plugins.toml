@@ -74,3 +74,13 @@ android_branch = "work/bt_audio_switch"
 spec = "docs/plugins/bt_audio_switch/spec.md"
 verify_so = ["kdeconnect_btaudioswitch.so"]
 verify_qml = ["/usr/share/kdeconnect/kdeconnect_btaudioswitch_config.qml", "/usr/share/plasma/plasmoids/org.kde.kdeconnect/contents/ui/BtAudioSwitch.qml"]
+
+[[plugins]]
+id = "adb_wifi"
+kind = "new_plugin"
+status = "active"
+desktop_branch = "work/adb_wifi"
+android_branch = "work/adb_wifi"
+spec = "docs/plugins/adb_wifi/spec.md"
+verify_so = ["kdeconnect_adbwifi.so"]
+verify_qml = ["/usr/share/kdeconnect/kdeconnect_adbwifi_config.qml", "/usr/share/plasma/plasmoids/org.kde.kdeconnect/contents/ui/AdbWifi.qml"]

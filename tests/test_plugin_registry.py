@@ -51,6 +51,7 @@ class PluginRegistryTests(unittest.TestCase):
                 "continuity_camera",
                 "remote_auth",
                 "bt_audio_switch",
+                "adb_wifi",
             ],
         )
 
@@ -65,6 +66,7 @@ class PluginRegistryTests(unittest.TestCase):
                 "continuity_camera",
                 "remote_auth",
                 "bt_audio_switch",
+                "adb_wifi",
             ],
         )
         self.assertEqual(
@@ -76,6 +78,7 @@ class PluginRegistryTests(unittest.TestCase):
                 "continuity_camera",
                 "remote_auth",
                 "bt_audio_switch",
+                "adb_wifi",
             ],
         )
 
@@ -86,9 +89,14 @@ class PluginRegistryTests(unittest.TestCase):
         self.assertIn("kdeconnect_continuitycamera.so", script)
         self.assertIn("kdeconnect_remoteauth.so", script)
         self.assertIn("kdeconnect_btaudioswitch.so", script)
+        self.assertIn("kdeconnect_adbwifi.so", script)
+        self.assertIn("/usr/share/kdeconnect/kdeconnect_adbwifi_config.qml", script)
         self.assertIn("/usr/share/plasma/plasmoids/org.kde.kdeconnect/contents/ui/ScreenStream.qml", script)
         self.assertIn("/usr/share/plasma/plasmoids/org.kde.kdeconnect/contents/ui/ContinuityCamera.qml", script)
         self.assertIn("/usr/share/plasma/plasmoids/org.kde.kdeconnect/contents/ui/BtAudioSwitch.qml", script)
+        self.assertIn("/usr/share/plasma/plasmoids/org.kde.kdeconnect/contents/ui/AdbWifi.qml", script)
+        control_text = (ROOT / "obs" / "kdeconnect" / "debian" / "control").read_text(encoding="utf-8")
+        self.assertIn("Suggests: adb,", control_text)
         self.assertIn("readelf -d /usr/bin/kdeconnect-screenstream-viewer", script)
         self.assertIn("readelf -d /usr/bin/kdeconnect-continuitycamera-bridge", script)
         self.assertIn("libgstreamer-1.0.so.0", script)

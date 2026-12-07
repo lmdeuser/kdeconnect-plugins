@@ -106,8 +106,8 @@ class ReproduceStackTests(unittest.TestCase):
         lock_data, issues = verify_lockfile(ROOT)
         self.assertEqual(issues, [])
         self.assertEqual(lock_data["schema_version"], SCHEMA_VERSION)
-        self.assertEqual(len(lock_data["targets"]["desktop"]["plugins"]), 6)
-        self.assertEqual(len(lock_data["targets"]["android"]["plugins"]), 6)
+        self.assertEqual(len(lock_data["targets"]["desktop"]["plugins"]), 7)
+        self.assertEqual(len(lock_data["targets"]["android"]["plugins"]), 7)
 
     def test_verify_lockfile_rejects_tampering_url_traversal_symlink_and_orphan(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
