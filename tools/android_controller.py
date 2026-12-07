@@ -193,6 +193,9 @@ def resolve_workstation_config(
     resolved_registry = (registry_path or (resolved_root / "plugins.toml")).resolve()
     env_map = dict(os.environ if env is None else env)
     local_env = parse_local_env(resolved_state / "local.env")
+    raw_xdg = env_map.get("XDG_CONFIG_HOME", "").strip()
+    xdg_config_home = Path(raw_xdg).expanduser() if raw_xdg else (Path.home() / ".config")
+    local_env.update(parse_local_env(xdg_config_home / "kdeconnect-plugins" / "local.env"))
 
     def _pick(key: str) -> str:
         return (env_map.get(key) or local_env.get(key) or "").strip()

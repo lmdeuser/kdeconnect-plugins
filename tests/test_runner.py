@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 from unittest import mock
 
@@ -69,11 +70,46 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("exec python3 tools/obs_controller.py", controller)
 
     def test_build_osc_command_isolates_cookiejar_and_disables_keyring(self) -> None:
-        cmd = build_osc_command("results", state_dir=Path("/var/tmp/state"))
-        self.assertEqual(
-            cmd,
-            ["osc", "--no-keyring", "--setopt", "cookiejar=/var/tmp/state/osc-cookiejar", "results"],
-        )
+        with tempfile.TemporaryDirectory() as tmp:
+            oscrc = Path(tmp) / "oscrc"
+            oscrc.write_text("[general]\napiurl = https://api.opensuse.org\n", encoding="utf-8")
+            with unittest.mock.patch.dict(os.environ, {"OSC_CONFIG": str(oscrc)}, clear=False):
+                cmd = build_osc_command("results", state_dir=Path("/var/tmp/state"))
+            self.assertEqual(
+                cmd,
+                [
+                    "osc",
+                    "--no-keyring",
+                    "--setopt",
+                    "use_keyring=0",
+                    "--setopt",
+                    "cookiejar=/var/tmp/state/osc-cookiejar",
+                    "--config",
+                    str(oscrc),
+                    "results",
+                ],
+            )
+
+    def test_run_osc_enforces_noninteractive_dbus_stdin_and_timeout(self) -> None:
+        import subprocess
+        from tools import obs_controller as oc
+        with tempfile.TemporaryDirectory() as tmp:
+            oscrc = Path(tmp) / "oscrc"
+            oscrc.write_text("[general]\napiurl = https://api.opensuse.org\n", encoding="utf-8")
+            env = dict(os.environ, OSC_CONFIG=str(oscrc), DBUS_SESSION_BUS_ADDRESS="unix:path=/fake")
+            with unittest.mock.patch.dict(os.environ, env, clear=True):
+                with unittest.mock.patch.object(oc.subprocess, "run") as mock_run:
+                    mock_run.return_value = subprocess.CompletedProcess(args=["osc"], returncode=0, stdout="ok", stderr="")
+                    oc._run_osc("api", "/about")
+                    cmd = mock_run.call_args.args[0]
+                    kw = mock_run.call_args.kwargs
+                    self.assertIn("--no-keyring", cmd)
+                    self.assertIn("use_keyring=0", cmd)
+                    self.assertIn("--config", cmd)
+                    self.assertIn(str(oscrc), cmd)
+                    self.assertEqual(kw["env"]["DBUS_SESSION_BUS_ADDRESS"], "")
+                    self.assertEqual(kw["stdin"], subprocess.DEVNULL)
+                    self.assertEqual(kw["timeout"], 300)
 
     def test_verify_controller_environment_accepts_disk_tmpdir_and_oscrc(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
