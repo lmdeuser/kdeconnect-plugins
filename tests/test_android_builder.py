@@ -607,6 +607,48 @@ class AndroidBuilderTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 remove_units(unit_dir, run_systemctl=False)
 
+    def test_host_local_env_overrides_state_local_env_and_respects_process_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            proj = base / "repo"
+            state_dir = proj / ".state"
+            xdg_dir = base / "xdg"
+            (state_dir).mkdir(parents=True)
+            (xdg_dir / "kdeconnect-plugins").mkdir(parents=True)
+
+            (state_dir / "local.env").write_text(
+                f"KDECONNECT_ANDROID_SRC={base / 'syncthing-src'}\n"
+                f"ANDROID_SDK_ROOT={base / 'syncthing-sdk'}\n"
+                f"TMPDIR={base / 'syncthing-tmp'}\n",
+                encoding="utf-8",
+            )
+            (xdg_dir / "kdeconnect-plugins" / "local.env").write_text(
+                f"KDECONNECT_ANDROID_SRC={base / 'host-src'}\n"
+                f"ANDROID_SDK_ROOT={base / 'host-sdk'}\n"
+                f"TMPDIR={base / 'host-tmp'}\n",
+                encoding="utf-8",
+            )
+
+            cfg = android_controller.resolve_workstation_config(
+                root=proj,
+                state_dir=state_dir,
+                env={"XDG_CONFIG_HOME": str(xdg_dir)},
+            )
+            self.assertEqual(cfg.android_src, (base / "host-src").resolve())
+            self.assertEqual(cfg.android_sdk_root, (base / "host-sdk").resolve())
+            self.assertEqual(cfg.tmpdir, (base / "host-tmp").resolve())
+
+            cfg_env = android_controller.resolve_workstation_config(
+                root=proj,
+                state_dir=state_dir,
+                env={
+                    "XDG_CONFIG_HOME": str(xdg_dir),
+                    "ANDROID_SDK_ROOT": str(base / "cli-sdk"),
+                },
+            )
+            self.assertEqual(cfg_env.android_sdk_root, (base / "cli-sdk").resolve())
+            self.assertEqual(cfg_env.android_src, (base / "host-src").resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

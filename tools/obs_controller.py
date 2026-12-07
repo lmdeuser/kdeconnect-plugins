@@ -68,9 +68,25 @@ IN_PROGRESS_STATES = {"scheduled", "dispatching", "blocked", "building", "finish
 SETTLED_REPO_CODES = {"published", "unpublished", "broken"}
 
 
-def build_osc_command(*args: str, state_dir: Path = STATE) -> list[str]:
+def build_osc_command(
+    *args: str,
+    state_dir: Path = STATE,
+    osc_config: Path | None = None,
+) -> list[str]:
     """Construct an osc command with keyring disabled and per-runner cookiejar isolation."""
-    return ["osc", "--no-keyring", "--setopt", f"cookiejar={state_dir / 'osc-cookiejar'}", *args]
+    cmd = [
+        "osc",
+        "--no-keyring",
+        "--setopt",
+        "use_keyring=0",
+        "--setopt",
+        f"cookiejar={state_dir / 'osc-cookiejar'}",
+    ]
+    resolved_cfg = osc_config if osc_config is not None else _resolve_osc_config(os.environ.get("OSC_CONFIG"))
+    if resolved_cfg is not None and resolved_cfg.is_file() and os.access(resolved_cfg, os.R_OK):
+        cmd.extend(["--config", str(resolved_cfg)])
+    cmd.extend(args)
+    return cmd
 
 
 @dataclass(frozen=True)
@@ -256,11 +272,21 @@ def _ensure_state_tmp() -> Path:
     return tmp
 
 
-def _run_osc(*args: str, cwd: Path | None = None, binary: bool = False) -> subprocess.CompletedProcess:
+def _run_osc(
+    *args: str,
+    cwd: Path | None = None,
+    binary: bool = False,
+    timeout_sec: int = 300,
+) -> subprocess.CompletedProcess:
     cmd = build_osc_command(*args)
+    env = dict(os.environ)
+    env["DBUS_SESSION_BUS_ADDRESS"] = ""
     return subprocess.run(
         cmd,
         cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        timeout=timeout_sec,
         check=True,
         capture_output=True,
         text=not binary,
@@ -1191,7 +1217,9 @@ def _cmd_status(project: str, package: str | None) -> int:
         )
         return 0
     cmd = build_osc_command("results", project, package, "-r", DEFAULT_DISTRO, "-a", DEFAULT_ARCH)
-    proc = subprocess.run(cmd, check=False)
+    env = dict(os.environ)
+    env["DBUS_SESSION_BUS_ADDRESS"] = ""
+    proc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, timeout=60, check=False)
     return proc.returncode
 
 

@@ -17,6 +17,13 @@ if [[ -r "$project/.state/local.env" ]]; then
     source "$project/.state/local.env"
     set +a
 fi
+host_local_env="${XDG_CONFIG_HOME:-$HOME/.config}/kdeconnect-plugins/local.env"
+if [[ -r "$host_local_env" ]]; then
+    set -a
+    # shellcheck source=/dev/null
+    source "$host_local_env"
+    set +a
+fi
 
 export TMPDIR="${caller_tmpdir:-${TMPDIR:-$project/.state/tmp}}"
 mkdir -p "$TMPDIR"
