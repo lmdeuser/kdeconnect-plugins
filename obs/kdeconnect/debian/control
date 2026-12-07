@@ -98,6 +98,7 @@ Depends: gstreamer1.0-libav,
 Recommends: bluez,
             gstreamer1.0-vaapi,
             systemsettings,
+Suggests: adb,
 Breaks: fuse (<< 3),
 Description: connect smartphones to your desktop devices
  Tool to integrate your smartphone, tablet, and desktop devices.

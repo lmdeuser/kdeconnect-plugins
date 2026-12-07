@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dmitriy Volkov <dennshield@duck.com>
+Date: Mon, 7 Dec 2026 17:32:49 +0500
+Subject: [PATCH 3/3] adb_wifi: preserve pending teardown on late phone status
+
+Assisted-by: Codex
+
+diff --git a/plugins/adb_wifi/CMakeLists.txt b/plugins/adb_wifi/CMakeLists.txt
+index 7ef0eaf4b071d9ff00b821dd055c8a4418556b67..c1499f31977f431da1621e4270585e07df5c7378 100644
+--- a/plugins/adb_wifi/CMakeLists.txt
++++ b/plugins/adb_wifi/CMakeLists.txt
+@@ -33,6 +33,9 @@ install(FILES "kdeconnect_adbwifi_config.qml" DESTINATION ${KDE_INSTALL_DATADIR}
+ if(BUILD_TESTING)
+     find_package(Qt6 ${QT_MIN_VERSION} REQUIRED COMPONENTS Test)
+     ecm_add_test(adbwifitest.cpp
+-        LINK_LIBRARIES kdeconnectcore kdeconnectadbwificommon Qt::Core Qt::Network Qt::Test)
++        LINK_LIBRARIES kdeconnectcore kdeconnectadbwificommon KF6::CoreAddons Qt::Core Qt::Network Qt::Test)
++    target_sources(adbwifitest PRIVATE ${PROJECT_SOURCE_DIR}/tests/testdevice.cpp)
++    add_dependencies(adbwifitest kdeconnect_adbwifi)
++    target_compile_definitions(adbwifitest PRIVATE ADBWIFI_PLUGIN_FILE="$<TARGET_FILE:kdeconnect_adbwifi>")
+     set_tests_properties(adbwifitest PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+ endif()
+diff --git a/plugins/adb_wifi/adbwifiplugin.cpp b/plugins/adb_wifi/adbwifiplugin.cpp
+index 853687defe51f8fc9a792eb6237ba5a82015f9ba..f5b0d0a294316dd443e08b788649cd12102f1dd1 100644
+--- a/plugins/adb_wifi/adbwifiplugin.cpp
++++ b/plugins/adb_wifi/adbwifiplugin.cpp
+@@ -523,17 +523,19 @@ void AdbWifiPlugin::receivePacket(const NetworkPacket &np)
+     }
+ 
+     if (msg.state == QLatin1String("active")) {
++        const bool samePortAwaitingPairing = m_state == QLatin1String("needs_pairing") && m_lastKnownRemotePort == msg.port;
+         m_phoneActiveOrManaged = true;
+         m_lastKnownRemotePort = msg.port;
+-        m_pendingActionTimer->stop();
+ 
+-        if (m_waitingForPhoneDisable || m_state == QLatin1String("pairing")) {
++        // An in-flight status reply must not interrupt phone-first teardown.
++        if (m_state == QLatin1String("disabling") || m_state == QLatin1String("pairing")) {
+             if (metaChanged) {
+                 Q_EMIT stateChanged();
+             }
+             return;
+         }
+ 
++        m_pendingActionTimer->stop();
+         const QString pinnedEndpoint = AdbWifi::formatEndpoint(device()->getLocalIpAddress(), msg.port);
+         if (pinnedEndpoint.isEmpty()) {
+             setState(QStringLiteral("error"), i18n("Peer device has no valid LAN IP address."));
+@@ -542,7 +544,6 @@ void AdbWifiPlugin::receivePacket(const NetworkPacket &np)
+ 
+         const bool sameEndpointInProgressOrReady = (m_activeEndpoint == pinnedEndpoint)
+             && (m_state == QLatin1String("connected") || m_state == QLatin1String("connecting"));
+-        const bool samePortAwaitingPairing = (m_state == QLatin1String("needs_pairing")) && (m_lastKnownRemotePort == msg.port);
+         if (sameEndpointInProgressOrReady || samePortAwaitingPairing) {
+             if (metaChanged) {
+                 Q_EMIT stateChanged();
+@@ -574,7 +575,8 @@ void AdbWifiPlugin::receivePacket(const NetworkPacket &np)
+ 
+     if (msg.state == QLatin1String("enabling")) {
+         m_phoneActiveOrManaged = true;
+-        if (!m_waitingForPhoneDisable && m_state != QLatin1String("connected") && m_state != QLatin1String("pairing")) {
++        if (m_state != QLatin1String("disabling") && m_state != QLatin1String("connected")
++            && m_state != QLatin1String("pairing")) {
+             m_pendingActionTimer->start(kEnableWaitTimeoutMs);
+             setState(QStringLiteral("enabling"));
+         } else if (metaChanged) {
+@@ -585,7 +587,7 @@ void AdbWifiPlugin::receivePacket(const NetworkPacket &np)
+ 
+     if (msg.state == QLatin1String("awaiting_bssid_trust")) {
+         m_phoneActiveOrManaged = true;
+-        if (!m_waitingForPhoneDisable) {
++        if (m_state != QLatin1String("disabling")) {
+             m_pendingActionTimer->start(kBssidTrustWaitTimeoutMs);
+             const QString promptMsg = i18n("Approve this Wi-Fi network in the Wireless Debugging prompt on your phone.");
+             setState(QStringLiteral("awaiting_bssid_trust"), promptMsg);
+diff --git a/plugins/adb_wifi/adbwifitest.cpp b/plugins/adb_wifi/adbwifitest.cpp
+index 5bb2b58a6e725dc77ac8cac930c347416d2072f4..cc2262bbc271906e3cf262ada48ae9b8f3666b09 100644
+--- a/plugins/adb_wifi/adbwifitest.cpp
++++ b/plugins/adb_wifi/adbwifitest.cpp
+@@ -4,9 +4,17 @@
+  * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
+  */
+ 
++#include <KPluginFactory>
++#include <KPluginMetaData>
++
+ #include <QHostAddress>
++#include <QSignalSpy>
++#include <QStandardPaths>
+ #include <QTest>
+ 
++#include "core/kdeconnectconfig.h"
++#include "core/kdeconnectplugin.h"
++#include "tests/testdevice.h"
+ #include "adbwifilogic.h"
+ 
+ class AdbWifiTest : public QObject
+@@ -21,6 +29,7 @@ private Q_SLOTS:
+     void testAdbConnectOutputParsing();
+     void testAdbGetStateAndDevicesParsing();
+     void testPairingCodeAndAllowlists();
++    void testActiveReplyDoesNotCancelDisableTimeout();
+ };
+ 
+ void AdbWifiTest::testPeerAddressValidationAndFormatting()
+@@ -221,6 +230,40 @@ void AdbWifiTest::testPairingCodeAndAllowlists()
+     QCOMPARE(paths.at(1), QStringLiteral("/opt/sdk/platform-tools/adb"));
+ }
+ 
++void AdbWifiTest::testActiveReplyDoesNotCancelDisableTimeout()
++{
++    QStandardPaths::setTestModeEnabled(true);
++    auto &config = KdeConnectConfig::instance();
++    const DeviceInfo deviceInfo = config.deviceInfo();
++    config.addTrustedDevice(deviceInfo);
++    TestDevice device(this, deviceInfo.id);
++
++    const KPluginMetaData metadata(QString::fromUtf8(ADBWIFI_PLUGIN_FILE));
++    const QVariantList args{QVariant::fromValue<Device *>(&device),
++                            metadata.pluginId(),
++                            QStringList{PACKET_TYPE_ADBWIFI_REQUEST},
++                            metadata.iconName()};
++    const auto result = KPluginFactory::instantiatePlugin<KdeConnectPlugin>(metadata, &device, args);
++    QVERIFY2(result, qPrintable(result.errorText));
++    auto *plugin = result.plugin;
++    QSignalSpy finished(plugin, SIGNAL(operationFinished(bool,QString)));
++    QVERIFY(finished.isValid());
++
++    NetworkPacket enabling(PACKET_TYPE_ADBWIFI_STATE);
++    enabling.set(QStringLiteral("state"), QStringLiteral("enabling"));
++    plugin->receivePacket(enabling);
++    QVERIFY(QMetaObject::invokeMethod(plugin, "disableAdbWifi"));
++    QVERIFY(device.getLastPacket());
++    QCOMPARE(device.getLastPacket()->get<QString>(QStringLiteral("action")), QStringLiteral("disable"));
++
++    NetworkPacket active(PACKET_TYPE_ADBWIFI_STATE);
++    active.set(QStringLiteral("state"), QStringLiteral("active"));
++    active.set(QStringLiteral("port"), 39123);
++    plugin->receivePacket(active);
++    QVERIFY(finished.wait(5000));
++    QCOMPARE(plugin->property("state").toString(), QStringLiteral("inactive"));
++}
++
+ QTEST_MAIN(AdbWifiTest)
+ 
+ #include "adbwifitest.moc"

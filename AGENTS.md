@@ -7,7 +7,7 @@ This repository (`lmdeuser/kdeconnect-plugins`) is the public engineering harnes
 
 ## 1. Repository Scope, Identity, and Confidentiality
 
-- Keep all tracked files, code, scripts, specs, comments, and commit messages in technical English.
+- Keep all tracked files, agent instructions, skills, documentation, plans, reports, dossiers, code, scripts, specs, comments, and commit messages in technical English (more token-efficient for LLM reasoning); Russian is allowed only in direct user chat replies.
 - Approved public maintainer and SPDX copyright identity: `Dmitriy Volkov <dennshield@duck.com>`.
 - Configure repository-local Git identity (`user.name` and `user.email`) to match the approved maintainer identity before committing.
 - Never commit secrets, `.oscrc`, private IPv4 addresses, local hostnames, local usernames, local filesystem paths, `.deb`/`.apk`/archive artifacts, or `.state/` files.

@@ -29,7 +29,7 @@ Or generate only the Portage overlay directory directly without cloning the upst
 ```bash
 python3 tools/gentoo_packaging.py \
   --output-dir ../repro/gentoo-overlay \
-  --ebuild-version 27.03.70_p1
+  --ebuild-version 27.03.70_p2-r1
 ```
 
 If you already have the pinned upstream tarball `kdeconnect-kde-<base_sha>.tar.bz2`, pass `--distfile <path>` (or `--preserve-manifest-from <existing-Manifest>`) to populate a GLEP-74 `Manifest` (`DIST ... BLAKE2B ... SHA512 ...`). Otherwise run `pkgdev manifest` or `ebuild ... manifest` on Gentoo after placing the overlay.
@@ -43,7 +43,7 @@ If you already have the pinned upstream tarball `kdeconnect-kde-<base_sha>.tar.b
   profiles/package.mask/gentoo-kdeconnect
   kde-misc/kdeconnect/
     metadata.xml
-    kdeconnect-27.03.70_p1.ebuild
+    kdeconnect-27.03.70_p2-r1.ebuild
     files/patches/<plugin_id>/<NNN>-*.patch
     Manifest                  # when --distfile or matching --preserve-manifest-from is supplied
 ```

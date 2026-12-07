@@ -15,12 +15,11 @@ import shutil
 import sys
 
 try:
-    from tools.reproduce_stack import verify_lockfile
+    from tools.reproduce_stack import DEFAULT_EBUILD_VERSION, verify_lockfile
 except ImportError:
-    from reproduce_stack import verify_lockfile
+    from reproduce_stack import DEFAULT_EBUILD_VERSION, verify_lockfile
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_EBUILD_VERSION = "27.03.70_p2"
 DEFAULT_REPO_NAME = "kdeconnect-continuity"
 
 EBUILD_VERSION_RE = re.compile(
@@ -133,11 +132,17 @@ def render_gentoo_metadata_xml() -> str:
     )
 
 
-def render_gentoo_ebuild(upstream_url: str, base_sha: str, patch_relpaths: list[str]) -> str:
+def render_gentoo_ebuild(
+    upstream_url: str,
+    base_sha: str,
+    patch_relpaths: list[str],
+    plugin_count: int | None = None,
+) -> str:
     """Render an EAPI 8 kde-misc/kdeconnect ebuild matching ::gentoo Qt6/KF6 atoms."""
     base_url = upstream_url.removesuffix(".git")
     src_uri = f"{base_url}/-/archive/{base_sha}/kdeconnect-kde-{base_sha}.tar.bz2"
     patch_lines = "\n".join(f'\t"${{FILESDIR}}/patches/{rel}"' for rel in patch_relpaths)
+    stack_label = f"{plugin_count}-plugin Continuity Stack" if plugin_count else "Continuity Plugin Stack"
     return (
         "# Copyright 2026 Gentoo Authors\n"
         "# SPDX-FileCopyrightText: 2026 Dmitriy Volkov <dennshield@duck.com>\n"
@@ -147,8 +152,8 @@ def render_gentoo_ebuild(upstream_url: str, base_sha: str, patch_relpaths: list[
         'ECM_TEST="forceoptional"\n'
         "KFMIN=6.3.0\n"
         "QTMIN=6.9.0\n"
-        "inherit ecm flag-o-matic kde.org udev xdg\n\n"
-        'DESCRIPTION="KDE Connect with 6-plugin Continuity Stack"\n'
+        "inherit ecm flag-o-matic kde.org optfeature udev xdg\n\n"
+        f'DESCRIPTION="KDE Connect with {stack_label}"\n'
         'HOMEPAGE="https://kdeconnect.kde.org/"\n'
         f'SRC_URI="{src_uri}"\n'
         f'S="${{WORKDIR}}/kdeconnect-kde-{base_sha}"\n\n'
@@ -250,6 +255,7 @@ def render_gentoo_ebuild(upstream_url: str, base_sha: str, patch_relpaths: list[
         "pkg_postinst() {\n"
         "\txdg_pkg_postinst\n"
         "\tuse digitizer && udev_reload\n"
+        '\toptfeature "ADB over Wi-Fi debugging integration" dev-util/android-tools\n'
         "}\n\n"
         "pkg_postrm() {\n"
         "\txdg_pkg_postrm\n"
@@ -354,7 +360,12 @@ def emit_gentoo_overlay(
                 old_ebuild.unlink()
 
         ebuild_path.write_text(
-            render_gentoo_ebuild(upstream_url, base_sha, patch_relpaths),
+            render_gentoo_ebuild(
+                upstream_url,
+                base_sha,
+                patch_relpaths,
+                plugin_count=len(desktop_lock["plugins"]),
+            ),
             encoding="utf-8",
         )
         ebuild_path.chmod(0o644)
