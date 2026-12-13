@@ -109,6 +109,22 @@ class PublicTreeCheckTests(unittest.TestCase):
             self.assertTrue(any(item.startswith("upstreams/") for item in strict_issues), strict_issues)
             self.assertTrue(any(item.startswith("worktrees/") for item in strict_issues), strict_issues)
 
+    def test_rejects_duckdns_personal_emails_and_external_denylist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            (root / "ddns.txt").write_text("url=https://lab." + "duck" + "dns.org\n", encoding="utf-8")
+            (root / "mail.txt").write_text("contact=user@" + "yan" + "dex.ru\n", encoding="utf-8")
+            (root / "host.txt").write_text("node=private-lab-node-42\n", encoding="utf-8")
+            denylist = Path(tmp) / "denylist.txt"
+            denylist.write_text("# comment\nprivate-lab-node-42\n", encoding="utf-8")
+
+            issues = scan_repository(root, staged_only=False, denylist_path=denylist)
+            joined = "\n".join(issues)
+            self.assertIn("ddns.txt: contains dynamic DNS domain", joined)
+            self.assertIn("mail.txt: contains personal email domain", joined)
+            self.assertIn("host.txt: matched external private denylist term", joined)
+
     def test_rejects_symlinks_in_worktree(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

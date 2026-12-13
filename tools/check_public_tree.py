@@ -20,6 +20,10 @@ CYRILLIC_RE = re.compile(r"[\u0400-\u04FF]")
 # Build local-path regexes dynamically so this module never triggers itself.
 HOME_PATH_RE = re.compile(rb"/" + rb"home/" + rb"[^/\s\"'`]+")
 SRV_TEMP_RE = re.compile(rb"/" + rb"srv/" + rb"temp\b")
+DUCKDNS_RE = re.compile(rb"(?i)\.duck" + rb"dns\.org\b")
+PERSONAL_EMAIL_RE = re.compile(
+    rb"(?i)@(?:[a-z0-9-]+\.)?(?:yan" + rb"dex\.ru|ya\.ru|mail\.ru)\b"
+)
 
 SECRET_PATTERNS = [
     re.compile(rb"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----"),
@@ -139,7 +143,33 @@ def _check_path_policy(rel: str, skip_state_dir: bool) -> str | None:
     return None
 
 
-def _check_content_policy(rel: str, data: bytes) -> list[str]:
+def _load_external_denylist(denylist_path: Path | None = None) -> list[bytes]:
+    if denylist_path is not None:
+        candidate = denylist_path
+    elif "PUBLIC_TREE_DENYLIST" in os.environ:
+        env_val = os.environ["PUBLIC_TREE_DENYLIST"].strip()
+        if not env_val:
+            return []
+        candidate = Path(env_val)
+    else:
+        candidate = Path.home() / ".config" / "git" / "public-push-denylist.txt"
+
+    if not candidate.is_file():
+        return []
+    terms: list[bytes] = []
+    for raw in candidate.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        terms.append(line.lower().encode("utf-8"))
+    return terms
+
+
+def _check_content_policy(
+    rel: str,
+    data: bytes,
+    denylist_terms: list[bytes] | None = None,
+) -> list[str]:
     issues: list[str] = []
     if b"\x00" in data:
         issues.append(f"{rel}: contains binary NUL bytes")
@@ -149,6 +179,16 @@ def _check_content_policy(rel: str, data: bytes) -> list[str]:
         issues.append(f"{rel}: contains local home directory path")
     if SRV_TEMP_RE.search(data):
         issues.append(f"{rel}: contains local workstation scratch path")
+    if DUCKDNS_RE.search(data):
+        issues.append(f"{rel}: contains dynamic DNS domain")
+    if PERSONAL_EMAIL_RE.search(data):
+        issues.append(f"{rel}: contains personal email domain")
+    if denylist_terms:
+        lowered = data.lower()
+        for term in denylist_terms:
+            if term in lowered:
+                issues.append(f"{rel}: matched external private denylist term")
+                break
 
     for pattern in SECRET_PATTERNS:
         if pattern.search(data):
@@ -180,12 +220,15 @@ def scan_repository(
     root: Path,
     staged_only: bool = True,
     skip_state_dir: bool = False,
+    denylist_path: Path | None = None,
 ) -> list[str]:
     """Return a list of policy violation descriptions for the given repository."""
     if staged_only:
         entries, issues = _collect_staged_entries(root)
     else:
         entries, issues = _collect_worktree_entries(root, skip_state_dir=skip_state_dir)
+
+    denylist_terms = _load_external_denylist(denylist_path=denylist_path)
 
     for rel, data in entries:
         path_issue = _check_path_policy(rel, skip_state_dir=skip_state_dir if not staged_only else False)
@@ -194,7 +237,7 @@ def scan_repository(
             continue
         if rel.startswith("LICENSES/"):
             continue
-        issues.extend(_check_content_policy(rel, data))
+        issues.extend(_check_content_policy(rel, data, denylist_terms=denylist_terms))
     return issues
 
 
