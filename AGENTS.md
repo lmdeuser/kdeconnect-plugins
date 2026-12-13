@@ -3,7 +3,7 @@
 
 # KDE Connect Plugin Engineering Harness
 
-This repository (`lmdeuser/kdeconnect-plugins`) is the public engineering harness, protocol specification hub, verification suite, and packaging workspace (Ubuntu 26.04 OBS and Gentoo Linux Portage EAPI 8) for KDE Connect plugins targeting upstream submission to KDE Invent.
+This repository (hosted primarily on the local private Git forge, with optional passive public mirror `lmdeuser/kdeconnect-plugins`) is the engineering harness, protocol specification hub, verification suite, and packaging workspace (Ubuntu 26.04 OBS and Gentoo Linux Portage EAPI 8) for KDE Connect plugins targeting upstream submission to KDE Invent.
 
 ## 1. Repository Scope, Identity, and Confidentiality
 
@@ -19,7 +19,7 @@ This repository (`lmdeuser/kdeconnect-plugins`) is the public engineering harnes
 1. **Public Harness and Packaging Hub (`lmdeuser/kdeconnect-plugins`)**:
    - Owns `AGENTS.md`, `README.md`, `plugins.toml`, `stack.lock.json`, `patches/`, `.agents/skills/`, `docs/`, `prototype/`, `obs/`, `gentoo/`, `tools/`, and `tests/`.
    - `plugins.toml` defines every registered plugin/enhancement (`id`, `kind`, `status`, `desktop_branch`, `android_branch`, `spec`, and `.deb` verification metadata).
-   - Whenever `work/<plugin_id>` branches or specs change, run `tools/export_stack_patches.py` and `tools/reproduce_stack.py verify-lock`, keep `README.md` and `docs/plugins/<plugin_id>/spec.md` synchronized, verify Gate 1 hygiene checks, and commit + push the public harness (`README.md`, `docs/`, `patches/`, `stack.lock.json`, tooling) to `origin/main` on GitHub (`https://github.com/lmdeuser/kdeconnect-plugins.git`). Note: pushing to `origin` (`lmdeuser/kdeconnect-plugins`) is separate from upstream `invent.kde.org`, which must never be pushed automatically.
+   - Whenever `work/<plugin_id>` branches or specs change, run `tools/export_stack_patches.py` and `tools/reproduce_stack.py verify-lock`, keep `README.md` and `docs/plugins/<plugin_id>/spec.md` synchronized, verify Gate 1 hygiene checks, and commit + push the public harness (`README.md`, `docs/`, `patches/`, `stack.lock.json`, tooling) to `origin/main` on the local private Git forge (`github` remains an optional passive remote for manual public mirroring only; never use GitHub runners). Note: pushing to `origin` is separate from upstream `invent.kde.org`, which must never be pushed automatically.
 2. **External Upstream KDE Connect Checkouts (configured in `.state/local.env`)**:
    - Desktop upstream: `https://invent.kde.org/network/kdeconnect-kde.git`
    - Android upstream: `https://invent.kde.org/network/kdeconnect-android.git`
