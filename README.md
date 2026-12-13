@@ -325,6 +325,7 @@ See [obs/README.md](obs/README.md) for `status`, `cleanup`, and `--remove` cron 
 | [tools/](tools/) | Lockfile reproducer, patch exporter, stack synthesis, OBS controller/packaging, Docker verifier, and hygiene checks |
 | [tests/](tests/) | Python `unittest` suite covering reproducer integrity, registry schema, packaging, runner safety gates, and tree hygiene |
 | [prototype/](prototype/) | Initial standalone Android `MediaProjection` probe; see [prototype/README.md](prototype/README.md) |
+| [LICENSE](LICENSE) | Top-level `GPL-3.0-only` license text; authoritative per-file licensing is defined via REUSE 3.0 |
 | [LICENSES/](LICENSES/) | License texts referenced by [REUSE.toml](REUSE.toml) |
 
 Run Gate 1 checks from the repository root with a disk-backed `TMPDIR` (no desktop C++ toolchain is installed or required here):
@@ -357,4 +358,4 @@ python3 -m unittest discover -s tests -v
 
 - **Verification scope:** Virtual Gate 4 acceptance and packaging verification targeted Ubuntu 26.04 LTS (`x86_64`, Wayland) and Android 15 (API 35). Gentoo Linux (Portage EAPI 8, Wayland) overlay emission and `gentoo-checks` runtime probes are derived from the same verified patch lockfile; live Gentoo `emerge` verification runs on target Gentoo hosts. X11 desktops and untested OEM Android builds or versions are outside verified claims until explicitly tested.
 - **Upstream KDE policy:** Upstream KDE repositories do not accept automated pull requests or AI-authored merge requests. Individual `work/<plugin_id>` branches stay free of packaging overlays, undergo human maintainer review, and are discussed on the [KDE Connect mailing list](https://mail.kde.org/mailman/listinfo/kdeconnect) before manual submission to KDE Invent; see [AGENTS.md](AGENTS.md).
-- **License:** Tracked files follow [REUSE 3.0](https://reuse.software/spec-3.0/) backed by [REUSE.toml](REUSE.toml) and [LICENSES/](LICENSES/) (`GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL` for plugin/tool code and docs, `BSD-2-Clause` for build helpers, `Apache-2.0` where upstream Android/Gradle components apply, and `CC0-1.0` for manifests).
+- **License:** The repository provides a top-level [LICENSE](LICENSE) (`GPL-3.0-only`) file; authoritative per-file licensing follows [REUSE 3.0](https://reuse.software/spec-3.0/) backed by [REUSE.toml](REUSE.toml) and [LICENSES/](LICENSES/) (`GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL` for plugin/tool code and docs, `BSD-2-Clause` for build helpers, `Apache-2.0` where upstream Android/Gradle components apply, and `CC0-1.0` for manifests).
