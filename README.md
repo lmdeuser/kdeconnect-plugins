@@ -74,24 +74,61 @@ Automates Android 11-16+ Wireless Debugging with a synchronized one-click toggle
 
 ## Install on Ubuntu 26.04 (x86_64, Wayland)
 
-Add the published [home:dwolfF:kdeconnect](https://build.opensuse.org/project/show/home:dwolfF:kdeconnect) APT repository ([xUbuntu_26.04 binaries](https://download.opensuse.org/repositories/home:/dwolfF:/kdeconnect/xUbuntu_26.04/)) on [Open Build Service](https://openbuildservice.org/) and upgrade Ubuntu's stock `25.12.3` KDE Connect packages alongside [`libei`](https://libinput.pages.freedesktop.org/libei/) `1.6.0` (`gstreamer1.0-pipewire` is declared directly in `kdeconnect` `Depends`):
+> [!IMPORTANT]
+> **Repository migration notice:** Public Ubuntu 26.04 APT distribution has migrated from openSUSE Build Service (`home:dwolfF:kdeconnect`, retired) to a standalone signed HTTPS APT repository at `https://13.140.71.14/kdeconnect/`.
+
+Download the Ed25519 repository signing key (`archive-keyring.gpg`; an ASCII-armored copy is also published at `Release.key`) to a temporary file, verify its fingerprint, install the keyring, add the DEB822 APT source, and upgrade Ubuntu's stock `25.12.3` KDE Connect packages alongside [`libei`](https://libinput.pages.freedesktop.org/libei/) `1.6.0` (`gstreamer1.0-pipewire` is declared directly in `kdeconnect` `Depends`):
 
 ```bash
-sudo install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://download.opensuse.org/repositories/home:/dwolfF:/kdeconnect/xUbuntu_26.04/Release.key \
-  | sudo tee /etc/apt/keyrings/kdeconnect-obs.asc >/dev/null
-echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/kdeconnect-obs.asc] https://download.opensuse.org/repositories/home:/dwolfF:/kdeconnect/xUbuntu_26.04/ /" \
-  | sudo tee /etc/apt/sources.list.d/kdeconnect-obs.list >/dev/null
+tmp_key=$(mktemp)
+curl --proto '=https' -fsSL https://13.140.71.14/kdeconnect/archive-keyring.gpg -o "$tmp_key"
+gpg --show-keys --with-fingerprint "$tmp_key"
+```
+
+Confirm the displayed Ed25519 signing key fingerprint before installing the key and enabling the repository:
+
+```text
+BB49 0FE3 ADD8 D629 BB64  472F FBAD 2735 7D02 495E
+```
+
+Install the verified keyring, configure the DEB822 APT source, and install:
+
+```bash
+sudo install -D -m 0644 "$tmp_key" /usr/share/keyrings/kdeconnect-apt.gpg
+rm -f "$tmp_key"
+sudo tee /etc/apt/sources.list.d/kdeconnect-apt.sources >/dev/null <<'EOF'
+Types: deb
+URIs: https://13.140.71.14/kdeconnect/
+Suites: /
+Architectures: amd64
+Signed-By: /usr/share/keyrings/kdeconnect-apt.gpg
+EOF
 sudo apt update && sudo apt install kdeconnect kdeconnect-libs qml6-module-org-kde-kdeconnect libei1
 pkill -x kdeconnectd || true
 ```
 
-After setup, `sudo apt update && sudo apt upgrade` pulls newer verified builds from OBS.
+After setup, `sudo apt update && sudo apt upgrade` pulls newer verified builds from `https://13.140.71.14/kdeconnect/`. Historical `~obs1` Debian revision suffixes are preserved for monotonic APT upgrade continuity from the retired openSUSE OBS repository.
 
-To remove the OBS repository and revert to Ubuntu's archive packages:
+### Migrating from openSUSE OBS
+
+If you previously configured the retired openSUSE Build Service repository (`home:dwolfF:kdeconnect`), remove the old OBS source and key first, then follow the installation steps above and run `sudo apt update && sudo apt upgrade`:
 
 ```bash
-sudo rm -f /etc/apt/sources.list.d/kdeconnect-obs.list /etc/apt/keyrings/kdeconnect-obs.asc
+sudo rm -f /etc/apt/sources.list.d/kdeconnect-obs.list \
+           /etc/apt/sources.list.d/kdeconnect-obs.sources \
+           /etc/apt/keyrings/kdeconnect-obs.asc
+```
+
+### Revert to Ubuntu archive packages
+
+To remove the APT repository and revert to Ubuntu's stock archive packages:
+
+```bash
+sudo rm -f /etc/apt/sources.list.d/kdeconnect-apt.sources \
+           /usr/share/keyrings/kdeconnect-apt.gpg \
+           /etc/apt/sources.list.d/kdeconnect-obs.list \
+           /etc/apt/sources.list.d/kdeconnect-obs.sources \
+           /etc/apt/keyrings/kdeconnect-obs.asc
 sudo apt update
 sudo apt install --allow-downgrades kdeconnect=25.12.3-0ubuntu1 kdeconnect-libs=25.12.3-0ubuntu1 qml6-module-org-kde-kdeconnect=25.12.3-0ubuntu1 libei1=1.5.0-3
 pkill -x kdeconnectd || true
@@ -289,17 +326,19 @@ Canvas interactions inside `ScreenCanvasWidget` (active only while streaming and
 - **Clipboard (`ClipboardPlugin`):**
   - Device button: **`Send clipboard`** (when background clipboard access is restricted on Android 10+, reads text or image URI from clipboard and pushes text or `kdeconnect.clipboard.file` up to 20 MiB to desktop).
 
-## Automated OBS pipeline and self-hosted runner
+## Automated APT packaging pipeline and self-hosted runner
 
 Upstream [kdeconnect-kde](https://invent.kde.org/network/kdeconnect-kde) and [kdeconnect-android](https://invent.kde.org/network/kdeconnect-android) evolve continuously. A self-hosted runner executes the workflow documented in [obs/README.md](obs/README.md) with zero local desktop C++ compilation:
 
 1. [tools/upstream_sync.py](tools/upstream_sync.py) fetches upstream KDE Invent over HTTPS with hardened Git flags (hooks, symlinks, submodules, LFS filters, and `ext::` protocols disabled) and records `kdeconnect-android` `origin/master` drift in `.state/sync/android.json`.
 2. Active `desktop_branch` entries in [plugins.toml](plugins.toml) are synthesized onto `obs/kdeconnect-staging` without mutating individual `work/<plugin_id>` branches, then verified with tree checks and [tools/check_kde_compliance.py](tools/check_kde_compliance.py).
-3. [tools/obs_packaging.py](tools/obs_packaging.py) builds deterministic [`3.0 (quilt)`](https://manpages.debian.org/unstable/dpkg-dev/dpkg-source.1.en.html) archives using [obs/kdeconnect/debian/](obs/kdeconnect/debian/) and uploads them to [home:dwolfF:kdeconnect:staging](https://build.opensuse.org/project/show/home:dwolfF:kdeconnect:staging), which compiles `xUbuntu_26.04` `x86_64`, runs [`ctest`](https://cmake.org/cmake/help/latest/manual/ctest.1.html), and enforces [`lintian`](https://salsa.debian.org/lintian/lintian) with zero errors.
+3. [tools/obs_packaging.py](tools/obs_packaging.py) builds deterministic [`3.0 (quilt)`](https://manpages.debian.org/unstable/dpkg-dev/dpkg-source.1.en.html) source bundles using [obs/kdeconnect/debian/](obs/kdeconnect/debian/), which are compiled inside an isolated rootless Ubuntu 26.04 (`amd64`) builder container (zero signing keys, compiler cache prohibited) running [`ctest`](https://cmake.org/cmake/help/latest/manual/ctest.1.html) and [`lintian`](https://salsa.debian.org/lintian/lintian).
 4. [tools/verify-deb.sh](tools/verify-deb.sh) runs host `dpkg-deb` path/mode/SUID audits followed by install/purge, ELF `readelf -d`, and `gst-inspect-1.0` element checks derived dynamically from [plugins.toml](plugins.toml) inside an offline [Rootless Docker](https://docs.docker.com/engine/security/rootless/) container built from [obs/verifier.Dockerfile](obs/verifier.Dockerfile).
-5. [tools/obs_controller.py](tools/obs_controller.py) verifies an `expected_srcmd5` TOCTOU lock on staging before promoting packages to [home:dwolfF:kdeconnect](https://build.opensuse.org/project/show/home:dwolfF:kdeconnect), backed by a per-fingerprint circuit breaker and automatic pruning.
+5. Only after all verification gates pass are the exact built `.deb` artifacts indexed into `Packages` and published alongside Ed25519-signed `Release` metadata (`InRelease` / `Release.gpg`, verified via standard `apt-secure` checksum chains) on the standalone rootless HTTPS APT mirror (`https://13.140.71.14/kdeconnect/`), replacing the retired openSUSE Build Service (`home:dwolfF:kdeconnect`) distribution target.
 
-To configure your own runner host, copy [.state.env.example](.state.env.example) to `.state/local.env` (`chmod 600`), provide OBS credentials on the runner, and sync/run:
+### Legacy OBS runner setup
+
+Legacy OBS XML metadata and [tools/obs_controller.py](tools/obs_controller.py) remain in the repository for source-packaging compatibility. If you still want to run the legacy OBS workflow against your own OBS project, copy [.state.env.example](.state.env.example) to `.state/local.env` (`chmod 600`), provide OBS credentials on the runner host, and sync/run:
 
 ```bash
 ./tools/sync-runner.sh
@@ -308,7 +347,7 @@ ssh <runner-host> '~/runners/kdeconnect-plugins/tools/run-controller.sh cycle --
 ssh <runner-host> 'python3 ~/runners/kdeconnect-plugins/tools/install_cron.py'
 ```
 
-See [obs/README.md](obs/README.md) for `status`, `cleanup`, and `--remove` cron commands.
+See [obs/README.md](obs/README.md) for legacy OBS `status`, `cleanup`, and `--remove` cron commands.
 
 ## Repository layout and local checks
 
@@ -352,7 +391,7 @@ python3 -m unittest discover -s tests -v
 | **Android capture & input APIs** | [`MediaProjection`](https://developer.android.com/media/grow/media-projection), [`AudioPlaybackCapture`](https://developer.android.com/media/platform/av-capture), [`MediaCodec`](https://developer.android.com/reference/android/media/MediaCodec), [`AudioDeviceCallback`](https://developer.android.com/reference/android/media/AudioDeviceCallback), [`Camera2`](https://developer.android.com/media/camera/camera2), [`AudioRecord`](https://developer.android.com/reference/android/media/AudioRecord), [`PdfDocument`](https://developer.android.com/reference/android/graphics/pdf/PdfDocument), [`FLAG_SECURE`](https://developer.android.com/reference/android/view/WindowManager.LayoutParams#FLAG_SECURE), [`AccessibilityService`](https://developer.android.org/reference/android/accessibilityservice/AccessibilityService), and [Foreground Service Types](https://developer.android.com/develop/background-work/services/fgs/service-types). |
 | **Android security, sharing & OTPs** | [`FileProvider`](https://developer.android.com/reference/androidx/core/content/FileProvider), [`NotificationListenerService`](https://developer.android.com/reference/android/service/notification/NotificationListenerService), [Android 15 Sensitive Notifications](https://developer.android.com/about/versions/15/behavior-changes-all#sensitive-notifications), [`RECEIVE_SENSITIVE_NOTIFICATIONS`](https://developer.android.com/reference/android/Manifest.permission#RECEIVE_SENSITIVE_NOTIFICATIONS), [`BiometricPrompt`](https://developer.android.com/reference/android/hardware/biometrics/BiometricPrompt), and [`apksigner`](https://developer.android.com/tools/apksigner). |
 | **Media & transport standards** | ITU-T H.264 video compression and Transport Layer Security ([H.264](https://www.itu.int/rec/T-REC-H.264), [RFC 8446 / TLS 1.3](https://datatracker.ietf.org/doc/html/rfc8446)). |
-| **Packaging, CI & compliance** | [Open Build Service](https://openbuildservice.org/), [Debian `3.0 (quilt)`](https://manpages.debian.org/unstable/dpkg-dev/dpkg-source.1.en.html), [`ctest`](https://cmake.org/cmake/help/latest/manual/ctest.1.html), [`lintian`](https://salsa.debian.org/lintian/lintian), [Rootless Docker](https://docs.docker.com/engine/security/rootless/), [REUSE 3.0](https://reuse.software/spec-3.0/), and [SPDX License List](https://spdx.org/licenses/). |
+| **Packaging, CI & compliance** | [Debian `3.0 (quilt)`](https://manpages.debian.org/unstable/dpkg-dev/dpkg-source.1.en.html), [`ctest`](https://cmake.org/cmake/help/latest/manual/ctest.1.html), [`lintian`](https://salsa.debian.org/lintian/lintian), [Rootless Docker](https://docs.docker.com/engine/security/rootless/), [Open Build Service](https://openbuildservice.org/) (legacy overlay), [REUSE 3.0](https://reuse.software/spec-3.0/), and [SPDX License List](https://spdx.org/licenses/). |
 
 ## Verification scope, upstream policy, and license
 

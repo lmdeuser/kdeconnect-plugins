@@ -1,9 +1,12 @@
 <!-- SPDX-FileCopyrightText: 2026 Dmitriy Volkov <dennshield@duck.com> -->
 <!-- SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL -->
 
-# Open Build Service (OBS) Runner and Packaging Guide
+# Ubuntu 26.04 Packaging Overlay and Legacy OBS Runner Guide
 
-Ubuntu 26.04 (`xUbuntu_26.04`, `x86_64`) desktop builds run across a two-project OBS setup driven from a dedicated runner host, with no local C++/Qt compilation and no GitHub Actions.
+> [!IMPORTANT]
+> **Migration notice:** Public Ubuntu 26.04 (`amd64`) desktop builds and signed APT publication have migrated from openSUSE Build Service (`home:dwolfF:kdeconnect`, retired) to an isolated rootless Ubuntu 26.04 builder container and standalone signed HTTPS APT mirror (`https://13.140.71.14/kdeconnect/`). The Debian `3.0 (quilt)` overlay (`obs/kdeconnect/debian/`), offline Rootless Docker verifier (`obs/verifier.Dockerfile`), and `tools/verify-deb.sh` remain the active packaging and verification stack; the OBS XML definitions and `osc` runner workflow documented below are retained as legacy reference/compatibility tooling.
+
+Ubuntu 26.04 (`xUbuntu_26.04`, `x86_64`) desktop builds previously ran across a two-project OBS setup driven from a dedicated runner host, with no local C++/Qt compilation and no GitHub Actions.
 
 ## Two-contour OBS setup
 
